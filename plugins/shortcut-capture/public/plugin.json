@@ -2,7 +2,7 @@
   "name": "shortcut-capture",
   "title": "截图",
   "description": "截图、标注和保存截图",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "zing",
   "platform": ["darwin", "win32"],
   "main": "index.html",

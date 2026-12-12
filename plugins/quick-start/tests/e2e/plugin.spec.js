@@ -7,8 +7,7 @@ import { expect, test } from '@playwright/test'
 import { boot, closeTestApp, executeView, install, launch, screenshot, settings } from './host.js'
 
 const source = fileURLToPath(new URL('../../src-ztools/', import.meta.url))
-const manifest = JSON.parse(await fs.readFile(path.join(source, 'plugin.json'), 'utf8'))
-const devPluginName = JSON.stringify(`${manifest.name}__dev`)
+const permissionPopup = 'ztools-internal-api-request-dialog'
 
 async function click(run, selector, text) {
   await expect.poll(() => run(`(() => {
@@ -18,6 +17,31 @@ async function click(run, selector, text) {
     element.click()
     return true
   })()`)).toBe(true)
+}
+
+async function approvePermissions(app, channels) {
+  const displayName = process.env.ZTOOLS_E2E_DISPLAY_NAME ?? (process.platform === 'darwin' ? '虚拟 16:9' : undefined)
+  await expect.poll(() => app.evaluate(({ BrowserWindow, screen }, { marker, displayName }) => {
+    const popup = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes(marker))
+    if (!popup?.isVisible()) return false
+    const parent = popup.getParentWindow()
+    if (!parent?.isVisible() || !popup.isModal()) return false
+    if (!displayName) return true
+
+    const area = screen.getAllDisplays().find(display => display.label === displayName)?.bounds
+    return Boolean(area) && [popup, parent].every(window => {
+      const bounds = window.getBounds()
+      return !window.isFocused() && !window.sdqdE2EWasFocused &&
+        bounds.x >= area.x && bounds.y >= area.y &&
+        bounds.x + bounds.width <= area.x + area.width &&
+        bounds.y + bounds.height <= area.y + area.height
+    })
+  }, { marker: permissionPopup, displayName })).toBe(true)
+  const popup = script => executeView(app, permissionPopup, script)
+  await expect.poll(() => popup(
+    "Array.from(document.querySelectorAll('.api-chip input'), input => input.value)",
+  )).toEqual(channels)
+  await click(popup, '[data-testid="popup-approve"]')
 }
 
 async function fill(run, selector, value) {
@@ -411,10 +435,8 @@ test('授权后读取已安装插件并把文件交给对应指令', async ({}, 
     const view = script => executeView(app, entry, script)
     await launch(setting, directory, 'ListPlugApp')
     await expect.poll(() => view('document.querySelector(".permission-action")?.innerText')).toContain('授权读取插件列表')
-    // Use the Settings plugin's real approval API only for this disposable profile.
-    expect(await setting(`ztools.internal.setPluginInternalApiGrants(${devPluginName}, ['internal:get-plugins','internal:launch'])`))
-      .toMatchObject({ success: true })
     await click(view, '.permission-action')
+    await approvePermissions(app, ['internal:get-plugins'])
     await expect.poll(() => view('document.querySelector(".list-row strong")?.textContent')).toBe('接收测试插件')
     await screenshot(app, entry, testInfo, '已安装插件列表')
 
@@ -441,6 +463,7 @@ test('授权后读取已安装插件并把文件交给对应指令', async ({}, 
     })()`)).toBe(true)
     await expect.poll(() => view('document.querySelector(".context-menu").getBoundingClientRect().bottom <= innerHeight')).toBe(true)
     await click(view, '.context-menu button', '接收测试插件')
+    await approvePermissions(app, ['internal:launch'])
     await expect.poll(() => executeView(app, receiverEntry, 'window.received')).toMatchObject({
       code: 'receive-files', type: 'files', payload: [{ path: input, name: 'fixture.txt', isFile: true, isDirectory: false }],
     })
@@ -463,10 +486,7 @@ test('授权后从 ZTools 应用目录读取软件并添加到分类', async ({}
     await launch(setting, directory, 'setting')
     await click(view, '.settings-toolbar button', '软件列表(4)')
     await click(view, '.el-dialog button', '读取应用列表')
-    await expect.poll(() => view('document.querySelector(".el-dialog [role=alert]")?.textContent'))
-      .toContain('请在 ZTools 中授权读取应用目录')
-    expect(await setting(`ztools.internal.resolveInternalApiRequest(${devPluginName}, ['internal:get-commands'])`))
-      .toMatchObject({ success: true })
+    await approvePermissions(app, ['internal:get-commands'])
 
     const expected = await setting(`ztools.internal.getCommands().then(({ commands }) => {
       const apps = commands.filter(command => command.type === 'direct' && command.subType === 'app')
@@ -475,7 +495,6 @@ test('授权后从 ZTools 应用目录读取软件并添加到分类', async ({}
     })`)
     expect(expected).not.toBeNull()
 
-    await click(view, '.el-dialog button', '读取应用列表')
     await click(view, '.el-dialog button[aria-label="搜索软件名称"]')
     await expectCenteredDialogs(view)
     await fill(view, 'input[aria-label="搜索软件"]', expected.title)
@@ -495,6 +514,36 @@ test('授权后从 ZTools 应用目录读取软件并添加到分类', async ({}
     await click(view, '.el-dialog button', '添加到分类')
     await expect.poll(() => view('sdqd.state().groups[0].children[0]'))
       .toMatchObject({ title: expected.title, target: expected.target, type: 'exe' })
+  } finally {
+    try { await closeTestApp(app) } finally { await fs.rm(root, { recursive: true, force: true }) }
+  }
+})
+
+test('旧版 ZTools 使用原授权接口，批准后可重新读取软件列表', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sdqd-legacy-permissions-e2e-'))
+  const directory = path.join(root, 'plugin')
+  const entry = pathToFileURL(path.join(directory, 'dist', 'index.html')).href
+  let app
+  try {
+    await fs.cp(source, directory, { recursive: true })
+    app = await boot(root)
+    const setting = await settings(app)
+    await install(setting, directory)
+    const view = script => executeView(app, entry, script)
+    await launch(setting, directory, 'setting')
+    await click(view, '.settings-toolbar button', '软件列表(4)')
+
+    // 模拟旧版宿主的 API 形状，申请仍由真实宿主的旧接口处理。
+    expect(await view('delete ztools.requestInternalApiPermissionsAndWait')).toBe(true)
+    expect(await view('typeof ztools.requestInternalApiPermissions')).toBe('function')
+    await click(view, '.el-dialog button', '读取应用列表')
+    await expect.poll(() => view('document.querySelector(".el-dialog [role=alert]")?.textContent'))
+      .toContain('未获得读取 ZTools 应用目录的权限')
+    await approvePermissions(app, ['internal:get-commands'])
+
+    await click(view, '.el-dialog button', '读取应用列表')
+    await expect.poll(() => view('document.querySelector(".el-dialog .el-table__body tr")?.textContent'))
+      .not.toBeFalsy()
   } finally {
     try { await closeTestApp(app) } finally { await fs.rm(root, { recursive: true, force: true }) }
   }

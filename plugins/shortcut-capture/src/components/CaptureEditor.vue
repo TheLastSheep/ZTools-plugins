@@ -1,5 +1,5 @@
 <template>
-  <main class="editor-shell" @contextmenu.prevent>
+  <main class="editor-shell" :class="{ anchored: placement }" @contextmenu.prevent>
     <section class="stage" :style="stageStyle">
       <canvas
         ref="canvasRef"
@@ -27,7 +27,7 @@
       >
     </section>
 
-    <footer class="editor-toolbar">
+    <footer class="editor-toolbar" :class="{ 'tips-below': placement?.toolbarTop < 34 }" :style="toolbarStyle">
       <button
         v-for="tool in tools"
         :key="tool.id"
@@ -177,10 +177,18 @@ const canvasStyle = computed(() => ({
   WebkitAppRegion: currentTool.value === 'move' ? 'drag' : 'no-drag'
 }))
 
+const placement = computed(() => editorData.value?.placement)
 const stageStyle = computed(() => ({
+  left: placement.value && `${placement.value.left}px`,
+  top: placement.value && `${placement.value.top}px`,
   width: `${displayWidth.value}px`,
   height: `${displayHeight.value}px`,
   WebkitAppRegion: currentTool.value === 'move' ? 'drag' : 'no-drag'
+}))
+
+const toolbarStyle = computed(() => placement.value && ({
+  left: `${placement.value.toolbarCenter}px`,
+  top: `${placement.value.toolbarTop}px`
 }))
 
 const annotationInputStyle = computed(() => {
@@ -1267,6 +1275,24 @@ watch([color, lineWidth, fontSizePx], updateSelectedStyle)
   color: var(--text-primary);
 }
 
+.anchored .stage,
+.anchored .editor-toolbar {
+  position: absolute;
+  margin: 0;
+}
+
+.anchored .editor-toolbar {
+  z-index: 1;
+  transform: translateX(-50%);
+}
+
+@media (max-width: 650px) {
+  .anchored .editor-toolbar {
+    justify-content: safe center;
+    overflow-x: auto;
+  }
+}
+
 .stage {
   position: relative;
   flex: 1;
@@ -1398,6 +1424,16 @@ watch([color, lineWidth, fontSizePx], updateSelectedStyle)
   white-space: nowrap;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
   transform: translate(-50%, 4px);
+}
+
+.tips-below [data-tooltip]::before {
+  top: calc(100% + 5px);
+  bottom: auto;
+}
+
+.tips-below [data-tooltip]::after {
+  top: calc(100% + 9px);
+  bottom: auto;
 }
 
 .icon-button[data-tooltip]:hover::before,

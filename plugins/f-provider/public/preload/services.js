@@ -102,6 +102,14 @@ const GH_PROXY_HOSTS = [
 // ──────────────────────────────────────────────────────────────────────────
 
 // 通过 window 对象向渲染进程注入 nodejs 能力
+// AI 识别内置提示词（按识别类型区分，key 与 _aiVisionRecognize 的 promptKey 对应）。
+// 提示词不落盘、不可由用户修改：识图 / 公式 / 表格各自优化，保证输出格式可解析。
+const AI_VISION_PROMPTS = {
+  text: '识别图片中的所有文字，按原文逐行输出，只输出识别到的文字，不要解释或附加说明。',
+  latex: '识别图片中的数学公式并输出对应的 LaTeX 源码。只输出 LaTeX 代码，不要用 $ 或 $$ 包裹，不要解释或附加说明。',
+  table: '识别图片中的表格，输出 Markdown 表格。第一行为表头，第二行为 |---| 分隔行，之后每个数据行一行；单元格内不要换行。只输出 Markdown 表格，不要解释或附加说明。'
+}
+
 window.services = {
   // 读文件
   readFile(file) {
@@ -460,19 +468,28 @@ window.services = {
     const signal = this._latexSignal
     // 释放可能已加载的旧引擎，避免覆盖文件后引用悬空
     this.latexDispose()
-    const ortZip = path.join(os.tmpdir(), `f-provider-latex-ort-${Date.now()}.zip`)
-    const modelsZip = path.join(os.tmpdir(), `f-provider-latex-models-${Date.now()}.zip`)
+    // 固定文件名：使 .part 续传缓存可跨「失败 → 重试」复用
+    const ortZip = path.join(os.tmpdir(), 'f-provider-dl-latex-ort.zip')
+    const modelsZip = path.join(os.tmpdir(), 'f-provider-dl-latex-models.zip')
     // 解压目录（产出顶层 onnxruntime-node/ 与 models/）
     const extractDir = path.join(os.tmpdir(), `f-provider-latex-extract-${Date.now()}`)
     // 装配目录：组装出 latex/{onnxruntime-node, models} 供整体拷贝
     const stageDir = path.join(os.tmpdir(), `f-provider-latex-stage-${Date.now()}`)
+    // 标记各 zip 是否下载完整：决定 finally 中保留还是清理对应 .part 续传缓存
+    let ortOk = false
+    let modelsOk = false
     try {
       fs.mkdirSync(extractDir, { recursive: true })
       fs.mkdirSync(stageDir, { recursive: true })
+      // 清理历次下载遗留的临时残骸（旧版带时间戳的 zip、异常退出未清的目录），排除本次的
+      this._cleanupLegacyTemp('f-provider-latex-ort-')
+      this._cleanupLegacyTemp('f-provider-latex-models-')
+      this._cleanupLegacyTemp('f-provider-latex-extract-', [extractDir])
+      this._cleanupLegacyTemp('f-provider-latex-stage-', [stageDir])
       // 1) 下载 ORT zip（小，占整体 0–50%）。
       if (onProgress) onProgress({ phase: 'downloading', percent: 0, loaded: 0, total: 0 })
-      const ortUrl = await this._applyGhProxy(cfg.ortUrl, hostIndex, signal)
-      await this._downloadFile(ortUrl, ortZip, (p) => {
+      const ortUrls = await this._ghProxyCandidates(cfg.ortUrl, hostIndex, signal)
+      await this._downloadFile(ortUrls, ortZip, (p) => {
         if (onProgress && p.phase === 'downloading') {
           onProgress({
             phase: 'downloading',
@@ -482,6 +499,7 @@ window.services = {
           })
         }
       }, undefined, signal)
+      ortOk = true
       // 可选 sha256 校验（ORT）
       if (cfg.ortSha256) {
         const sum = await this._sha256File(ortZip)
@@ -490,8 +508,8 @@ window.services = {
         }
       }
       // 2) 下载 models zip（大，~179MB，占整体 50–100%）。
-      const modelsUrl = await this._applyGhProxy(cfg.modelsUrl, hostIndex, signal)
-      await this._downloadFile(modelsUrl, modelsZip, (p) => {
+      const modelsUrls = await this._ghProxyCandidates(cfg.modelsUrl, hostIndex, signal)
+      await this._downloadFile(modelsUrls, modelsZip, (p) => {
         if (onProgress && p.phase === 'downloading') {
           onProgress({
             phase: 'downloading',
@@ -501,6 +519,7 @@ window.services = {
           })
         }
       }, undefined, signal)
+      modelsOk = true
       // 可选 sha256 校验（models）
       if (cfg.modelsSha256) {
         const sum = await this._sha256File(modelsZip)
@@ -543,6 +562,13 @@ window.services = {
       this._latexSignal = null
       try { fs.unlinkSync(ortZip) } catch (_) {}
       try { fs.unlinkSync(modelsZip) } catch (_) {}
+      // 下载成功的 zip 清掉续传缓存；失败/中断的保留 .part 供下次续传
+      if (ortOk) this._discardPart(ortZip + '.part')
+      if (modelsOk) this._discardPart(modelsZip + '.part')
+      if (this._resumeETags) {
+        if (ortOk) delete this._resumeETags[ortZip + '.part']
+        if (modelsOk) delete this._resumeETags[modelsZip + '.part']
+      }
       try { fs.rmSync(extractDir, { recursive: true, force: true }) } catch (_) {}
       try { fs.rmSync(stageDir, { recursive: true, force: true }) } catch (_) {}
     }
@@ -727,91 +753,286 @@ window.services = {
     return this._pickFastestMirror(rawUrl, signal)
   },
 
+
+  // 构造带故障转移的下载候选地址列表，供 _downloadFile 在失败时逐个轮换。
+  // 首选地址与 _applyGhProxy 的选择规则一致（竞速最快 / 指定 host / 直连），其后依次
+  // 附上其余镜像，最后以直连原始 URL 兜底。非 github.com 域名不做代理，仅返回 [rawUrl]。
+  // 这样单个加速点中途断流或返回异常内容时，无需用户手动「选择 host 重试」即可自动恢复。
+  // hostIndex 语义同 _applyGhProxy：undefined 竞速、-1 直连、0..N-1 指定镜像。
+  // 返回：Promise<string[]> 候选地址数组（至少 1 个）。
+  async _ghProxyCandidates(rawUrl, hostIndex, signal) {
+    const primary = await this._applyGhProxy(rawUrl, hostIndex, signal)
+    let isGh = false
+    try { isGh = new URL(rawUrl).hostname === 'github.com' } catch (_) {}
+    if (!isGh) return [primary]
+    // 用户明确选择直连时尊重其选择，不再追加镜像
+    if (hostIndex === -1) return [primary]
+    const rest = GH_PROXY_HOSTS.map((p) => p + rawUrl).filter((u) => u !== primary)
+    // 直连原始 URL 放最后兜底（镜像全部失败时仍有机会成功）
+    return [primary].concat(rest, [rawUrl])
+  },
+
   // 暴露加速 host 列表给前端（用于「选择 host 重试」UI）。
   ghProxyHosts() {
     return GH_PROXY_HOSTS.slice()
   },
 
-  // 下载 native.zip 到临时目录，支持 3xx 重定向跟随（兼容 GitHub release 跳 CDN）。
-  // onProgress({ phase, percent, loaded, total }) 用于上报进度。
-  // signal: 可选的取消信号对象 { aborted, req }，aborted=true 时立即销毁请求中断下载。
-  _downloadFile(url, dest, onProgress, maxRedirects, signal) {
-    maxRedirects = maxRedirects == null ? 5 : maxRedirects
-    return new Promise((resolve, reject) => {
-      if (signal && signal.aborted) {
-        reject(new Error('下载已取消'))
+  // 下载文件到 dest：断点续传 + 完整性校验 + 空闲超时 + 失败重试轮换镜像。
+  // 背景（issue #675）：旧实现只认写文件流的 'finish' 事件，加速镜像中途断开时会把
+  // 截断的 zip 当成下载成功 → 解压不出内容 → 报「解压完成但未找到 native 目录」。
+  // 健壮性设计：
+  //   - 完整性：收完后校验「实际字节数 === Content-Length」与 zip 魔数（PK\x03\x04），
+  //     不符即判为截断并重试，绝不把残缺文件交给解压环节。无需维护 sha256。
+  //   - 续传：未下完的内容写入 <dest>.part，重试时带 Range: bytes=<已收字节>- 续传，
+  //     并以 If-Range 携带 ETag，远端文件变更时服务端回 200 全量，避免拼接出坏包。
+  //     实测 gh-proxy 各镜像与 GitHub 直连均支持 Range（206），且同一资产跨镜像
+  //     ETag/总大小一致，因此断线后可换镜像继续下载。
+  //   - 超时：连续 IDLE_TIMEOUT_MS 未收到数据即判定为 stall 并重试，避免连接挂死。
+  //   - 重试：url 可为字符串或候选地址数组（[原始URL, ...镜像URL]）；每次失败轮换到
+  //     下一个候选，全部候选各试一次仍失败则抛最后一次的错误。
+  // 参数：
+  //   url          字符串或候选地址数组（后者用于失败轮换镜像）
+  //   dest         目标文件路径；成功后才由 .part 重命名为 dest
+  //   onProgress   进度回调；loaded/total 恒为全量口径（含续传已收部分）
+  //   maxRedirects 重定向上限，缺省 5
+  //   signal       取消信号 { aborted, req }；取消时清理 .part 并以「下载已取消」reject
+  // 返回：Promise<void>，下载完整且校验通过时 resolve，否则 reject（带可读原因）。
+  async _downloadFile(url, dest, onProgress, maxRedirects, signal) {
+    const candidates = Array.isArray(url) ? url.slice() : [url]
+    const partFile = dest + '.part'
+    let lastErr = null
+    for (let i = 0; i < candidates.length; i++) {
+      if (signal && signal.aborted) throw new Error('下载已取消')
+      try {
+        await this._downloadOnce(candidates[i], dest, partFile, onProgress, maxRedirects, signal)
         return
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e)
+        // 用户取消：立即终止，不再轮换候选
+        if ((signal && signal.aborted) || msg === '下载已取消') {
+          this._discardPart(partFile)
+          throw e
+        }
+        lastErr = e
+        // 远端文件已变更 / 返回了非 zip 内容：.part 不可信，丢弃后换候选从头下
+        if (e && e.discardPart) this._discardPart(partFile)
       }
-      let parsed
-      try { parsed = new URL(url) } catch (e) { reject(e); return }
-      const client = parsed.protocol === 'https:' ? https : http
-      const req = client.get(parsed, (res) => {
-        // 注册到 signal：取消时可直接 destroy 当前请求
-        if (signal) {
-          signal.req = req
-          if (signal.aborted) {
-            try { req.destroy() } catch (_) {}
-            reject(new Error('下载已取消'))
+    }
+    throw lastErr || new Error('下载失败')
+  },
+
+  // 丢弃未完成的 .part 续传缓存。
+  // partFile: <dest>.part 路径；文件不存在时静默忽略。
+  _discardPart(partFile) {
+    try { fs.unlinkSync(partFile) } catch (_) {}
+  },
+
+  // 清理系统临时目录中旧版本/历次下载流程遗留的带时间戳残留文件与目录。
+  // 旧实现的临时名形如 f-provider-native-win.zip-<ts>.zip、f-provider-extract-<ts>，
+  // 在窗口被关闭等异常退出时 finally 不会执行，残骸（含截断的 zip）会长期占用磁盘。
+  // 只匹配「以 13 位毫秒时间戳结尾」的旧命名，不触碰当前流程使用的固定名文件与 .part 续传缓存。
+  // prefix:    临时名的字面前缀（如 'f-provider-native-'）
+  // excludeAbs: 可选的绝对路径数组，这些路径即使匹配也跳过（用于保护本次流程正在用的目录）
+  // 任何失败都静默忽略，清理失败不影响主流程。
+  _cleanupLegacyTemp(prefix, excludeAbs) {
+    let dir = null
+    try { dir = os.tmpdir() } catch (_) { return }
+    let entries = []
+    try { entries = fs.readdirSync(dir) } catch (_) { return }
+    const skip = new Set(Array.isArray(excludeAbs) ? excludeAbs : [])
+    for (const name of entries) {
+      if (!name.startsWith(prefix)) continue
+      // 仅匹配旧版「<前缀>...-<13位时间戳>[.扩展名]」命名（如 f-provider-native-win.zip-1797074403307.zip、
+      // f-provider-latex-ort-1797074403307.zip）；新格式的固定名与 .part 缓存不带时间戳，不会被误删
+      if (!/-\d{13}(\.[a-z0-9]+)?$/i.test(name)) continue
+      const full = path.join(dir, name)
+      if (skip.has(full)) continue
+      try {
+        if (fs.statSync(full).isDirectory()) fs.rmSync(full, { recursive: true, force: true })
+        else fs.unlinkSync(full)
+      } catch (_) {}
+    }
+  },
+
+  // 单个候选地址的一次下载尝试：跟随重定向、断点续传、空闲超时与收尾完整性校验。
+  // 仅当响应体完整收完且校验通过，才把 .part 重命名为 dest 并 resolve；任何失败都
+  // reject，由 _downloadFile 决定是否换候选重试。截断/连接重置时保留 .part 供下次续传；
+  // 抛出的错误若带 discardPart=true，表示 .part 已不可信需丢弃（远端文件已变更等）。
+  // 重定向在函数内递归跟随，每跳消耗一次 redirectsLeft，避免外层重试重复计数。
+  _downloadOnce(url, dest, partFile, onProgress, maxRedirects, signal) {
+    const IDLE_TIMEOUT_MS = 120000
+    const MAX_REDIRECTS = maxRedirects == null ? 5 : maxRedirects
+    const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04])
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let idleTimer = null
+      let curReq = null
+      const finish = (err) => {
+        if (settled) return
+        settled = true
+        if (idleTimer) clearTimeout(idleTimer)
+        // 任一失败路径上若用户已取消，统一按「下载已取消」上报，
+        // 保证调用方拿到的永远是 cancelled 语义而不是超时/中断文案
+        if (err && signal && signal.aborted) err = new Error('下载已取消')
+        if (err) reject(err)
+        else resolve()
+      }
+      // 空闲超时：连续 IDLE_TIMEOUT_MS 无数据即判定 stall，销毁请求并按失败处理（可续传）
+      const armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => {
+          try { curReq && curReq.destroy() } catch (_) {}
+          finish(new Error('下载超时（连接停滞），请重试或更换加速点'))
+        }, IDLE_TIMEOUT_MS)
+      }
+      // 发起一次 HTTP 请求；重定向时递归调用自身并消耗 redirectsLeft
+      const request = (u, redirectsLeft) => {
+        if (settled) return
+        if (signal && signal.aborted) { finish(new Error('下载已取消')); return }
+        let parsed
+        try { parsed = new URL(u) } catch (e) { finish(e); return }
+        const client = parsed.protocol === 'https:' ? https : http
+        const headers = {}
+        const have = fs.existsSync(partFile) ? fs.statSync(partFile).size : 0
+        // 断点续传：以 .part 已有字节数为 Range 起点；If-Range 保证远端未变更才续传
+        if (have > 0) {
+          headers['Range'] = 'bytes=' + have + '-'
+          const etag = this._resumeETags ? this._resumeETags[partFile] : null
+          if (etag) headers['If-Range'] = etag
+        }
+        const req = client.get(parsed, { headers }, (res) => {
+          curReq = req
+          if (signal) {
+            signal.req = req
+            if (signal.aborted) {
+              try { req.destroy() } catch (_) {}
+              finish(new Error('下载已取消'))
+              return
+            }
+          }
+          // 3xx：跟随重定向（兼容 GitHub Release 跳 CDN）
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume()
+            if (redirectsLeft <= 0) { finish(new Error('下载重定向次数过多')); return }
+            const next = new URL(res.headers.location, parsed).toString()
+            req.destroy()
+            request(next, redirectsLeft - 1)
             return
           }
-        }
-        // 取消检查：响应头到达后也检查一次
-        if (signal && signal.aborted) {
-          try { req.destroy() } catch (_) {}
-          try { fs.unlinkSync(dest) } catch (_) {}
-          reject(new Error('下载已取消'))
-          return
-        }
-        // 重定向
-        if (
-          res.statusCode >= 300 &&
-          res.statusCode < 400 &&
-          res.headers.location
-        ) {
-          res.resume()
-          if (maxRedirects <= 0) {
-            reject(new Error('下载重定向次数过多'))
+          let start = 0
+          let total = Number(res.headers['content-length']) || 0
+          if (res.statusCode === 206) {
+            const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(res.headers['content-range'] || '')
+            if (m && parseInt(m[1], 10) === have) {
+              start = have
+              total = m[3] !== '*' ? parseInt(m[3], 10) : total
+            } else {
+              // 起点不一致或无 Content-Range：续传结果不可信，丢弃 .part 后重发本地址
+              res.resume()
+              this._discardPart(partFile)
+              req.destroy()
+              request(u, redirectsLeft)
+              return
+            }
+          } else if (res.statusCode !== 200) {
+            res.resume()
+            finish(new Error('下载失败: HTTP ' + res.statusCode))
             return
+          } else if (have > 0) {
+            // 带 Range 却得到 200：服务端不支持续传或远端已变更，丢弃 .part 从头下载
+            this._discardPart(partFile)
           }
-          const next = new URL(res.headers.location, parsed).toString()
-          this._downloadFile(next, dest, onProgress, maxRedirects - 1, signal)
-            .then(resolve, reject)
-          return
-        }
-        if (res.statusCode !== 200) {
-          res.resume()
-          reject(new Error('下载失败: HTTP ' + res.statusCode))
-          return
-        }
-        const total = Number(res.headers['content-length']) || 0
-        let loaded = 0
-        const file = fs.createWriteStream(dest)
-        res.on('data', (chunk) => {
-          loaded += chunk.length
-          if (onProgress) {
-            onProgress({
-              phase: 'downloading',
-              loaded,
-              total,
-              percent: total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0
+          // 记录远端资产 ETag，供后续重试做 If-Range 校验（按 .part 路径隔离）
+          if (res.headers.etag) {
+            if (!this._resumeETags) this._resumeETags = {}
+            this._resumeETags[partFile] = res.headers.etag
+          }
+          const ws = start > 0
+            ? fs.createWriteStream(partFile, { flags: 'a' })
+            : fs.createWriteStream(partFile)
+          let received = 0
+          res.on('data', (chunk) => {
+            armIdle()
+            received += chunk.length
+            if (onProgress) {
+              const loadedAbs = start + received
+              onProgress({
+                phase: 'downloading',
+                loaded: loadedAbs,
+                total,
+                percent: total > 0 ? Math.min(100, Math.round((loadedAbs / total) * 100)) : 0
+              })
+            }
+          })
+          res.on('error', (err) => {
+            try { ws.destroy() } catch (_) {}
+            // 用户取消会以 destroy 触发本事件：须优先按「取消」上报，调用方据此区分
+            // 「用户取消」与「下载出错」（前者 UI 回到 missing，后者才显示错误）
+            finish(signal && signal.aborted ? new Error('下载已取消') : err)
+          })
+          // 对端提前关闭连接（旧实现漏处理的事件）：按截断处理，保留 .part 供续传
+          res.on('aborted', () => {
+            try { ws.destroy() } catch (_) {}
+            finish(signal && signal.aborted
+              ? new Error('下载已取消')
+              : new Error('下载中断（连接被重置），请重试或更换加速点'))
+          })
+          res.pipe(ws)
+          ws.on('error', (err) => finish(err))
+          ws.on('finish', () => {
+            ws.close(() => {
+              if (settled) return
+              if (signal && signal.aborted) { finish(new Error('下载已取消')); return }
+              const size = fs.existsSync(partFile) ? fs.statSync(partFile).size : 0
+              // 完整性校验 1：实际字节数必须等于 Content-Length（total>0 时）。
+              // 这是 issue #675 的直接修复点——截断的 zip 在此被拦截，不再流入解压。
+              if (total > 0 && size !== total) {
+                const err = new Error(
+                  '下载不完整（已收到 ' + (size / 1048576).toFixed(1) +
+                  ' / ' + (total / 1048576).toFixed(1) + ' MB），请重试或更换加速点'
+                )
+                finish(err)
+                return
+              }
+              // 完整性校验 2：目标为 zip 时校验魔数，拦截镜像返回的错误页面/ HTML
+              if (/\.zip$/i.test(dest)) {
+                if (size < 4) {
+                  this._discardPart(partFile)
+                  const err = new Error('下载内容为空（加速点未返回文件），请更换加速点重试')
+                  err.discardPart = true
+                  finish(err)
+                  return
+                }
+                let head = null
+                try {
+                  const fd = fs.openSync(partFile, 'r')
+                  head = Buffer.alloc(4)
+                  fs.readSync(fd, head, 0, 4, 0)
+                  fs.closeSync(fd)
+                } catch (e) { finish(e); return }
+                if (!head.equals(ZIP_MAGIC)) {
+                  this._discardPart(partFile)
+                  const err = new Error('下载内容不是有效的 zip（加速点可能返回了错误页面），请更换加速点重试')
+                  err.discardPart = true
+                  finish(err)
+                  return
+                }
+              }
+              try {
+                fs.renameSync(partFile, dest)
+              } catch (e) { finish(e); return }
+              finish()
             })
-          }
+          })
         })
-        // 响应流异常（含取消 destroy 触发的 socket 中断）时 reject，避免 Promise 悬挂
-        res.on('error', (err) => {
-          try { file.destroy() } catch (_) {}
-          reject(err)
-        })
-        res.pipe(file)
-        file.on('finish', () => file.close(() => resolve()))
-        file.on('error', (err) => {
-          try { fs.unlinkSync(dest) } catch (_) {}
-          reject(err)
-        })
-      })
-      req.on('error', reject)
+        curReq = req
+        armIdle()
+        req.on('error', (err) => finish(signal && signal.aborted ? new Error('下载已取消') : err))
+      }
+      request(url, MAX_REDIRECTS)
     })
   },
+
 
   // 流式 sha256 校验
   _sha256File(filePath) {
@@ -824,10 +1045,14 @@ window.services = {
     })
   },
 
-  // 解压 zip 到目标目录（幂等覆盖）。
-  //  - Windows: PowerShell Expand-Archive -Force。
+  // 解压 zip 到目标目录（幂等覆盖），并在解压后校验确有产物。
+  // 不只看子进程退出码：issue #675 中 Expand-Archive 解析截断 zip 时报错却以 0 退出且
+  // 不解压任何文件，调用方仅凭退出码会误判成功。故统一以「目标目录非空」作为成功判据。
+  //  - Windows: 优先系统自带 tar.exe（bsdtar，失败返回非 0）；不可用时回退 Expand-Archive -Force。
   //  - macOS:   系统 unzip -o（覆盖），并对整个解压目录递归去 quarantine，
   //             避免 Gatekeeper 拦截 dlopen（native 的 dylib、latex onnxruntime-node 的 .node 均需此处理）。
+  // 参数：zipPath 为 zip 文件路径；destDir 为目标目录（不存在会自动创建）。
+  // 异常：解压失败或目标目录无任何产物时抛 Error（含子进程输出便于定位）。
   _extractZip(zipPath, destDir) {
     const { spawnSync } = require('node:child_process')
     if (process.platform === 'darwin') {
@@ -837,34 +1062,117 @@ window.services = {
       })
       if (r.status !== 0) {
         const detail = (r.stderr || r.stdout || '').toString().trim()
-        throw new Error('解压失败' + (detail ? ': ' + detail : ''))
+        // Windows Compress-Archive 打的 zip 条目用反斜杠作路径分隔符，unzip 会打
+        // 「appears to use backslashes」warning 并以状态码 1 退出，但内容已按目录
+        // 层级成功解出——放行，否则 latex-models.zip 在 macOS 上必然"下载失败"。
+        if (!/appears to use backslashes as path separators/.test(detail)) {
+          throw new Error('解压失败' + (detail ? ': ' + detail : ''))
+        }
       }
+      // 另一些写入器/解压器组合（NTFS/Unix 宿主标记的反斜杠条目）会把条目解成
+      // 文件名带字面反斜杠的扁平文件（如 "models\encoder.onnx"），统一归位成
+      // 真实目录层级；unzip 已正常按层级解出时此步是空操作。
+      this._normalizeBackslashNames(destDir)
       // 解压出的二进制带下载来源的 quarantine 属性时，dlopen 会被 Gatekeeper 拦截。
       // 对整个 destDir 递归去除，兼容 native/、onnxruntime-node/、models/ 等任意顶层目录。
       spawnSync('xattr', ['-dr', 'com.apple.quarantine', destDir], {
         stdio: 'ignore'
       })
+      // 产物校验：损坏/截断的 zip 可能解压不出任何文件
+      let macEntries = []
+      try { macEntries = fs.readdirSync(destDir) } catch (_) {}
+      if (!macEntries.length) {
+        throw new Error('解压失败：压缩包为空或已损坏（未解压出任何文件），请重新下载或更换加速点')
+      }
       return
     }
-    const psScript =
-      'Expand-Archive -Path ' +
-      "'" + zipPath.replace(/'/g, "''") + "'" +
-      ' -DestinationPath ' +
-      "'" + destDir.replace(/'/g, "''") + "'" +
-      ' -Force'
-    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    // Windows：优先用系统自带 tar.exe（Win10 1803+ 的 bsdtar）解压。
+    // 不用 Expand-Archive 的原因（issue #675）：它遇到截断/损坏的 zip 时会报
+    // 「找不到中央目录结尾记录」却仍以退出码 0 结束，且一个文件都不解压，调用方
+    // 若只看退出码就会误判成功。tar 解压失败会返回非 0，可可靠感知。
+    let r = spawnSync('tar', ['-xf', zipPath, '-C', destDir], {
       encoding: 'utf8',
       shell: false
     })
-    if (r.status !== 0) {
-      const detail = (r.stderr || r.stdout || '').toString().trim()
-      throw new Error('解压失败' + (detail ? ': ' + detail : ''))
+    if (r.error || r.status !== 0) {
+      // tar 不可用或失败：回退 Expand-Archive，并以「目标目录是否有产物」判定成败
+      const psScript =
+        'Expand-Archive -Path ' +
+        "'" + zipPath.replace(/'/g, "''") + "'" +
+        ' -DestinationPath ' +
+        "'" + destDir.replace(/'/g, "''") + "'" +
+        ' -Force'
+      r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        encoding: 'utf8',
+        shell: false
+      })
+      if (r.error || r.status !== 0) {
+        const detail = (r.stderr || r.stdout || '').toString().trim()
+        throw new Error('解压失败' + (detail ? ': ' + detail : ''))
+      }
+    }
+    // 不信任退出码：解压后目标目录必须非空（空 zip / 损坏 zip 会在此暴露）
+    let extracted = []
+    try { extracted = fs.readdirSync(destDir) } catch (_) {}
+    if (!extracted.length) {
+      throw new Error('解压失败：压缩包为空或已损坏（未解压出任何文件），请重新下载或更换加速点')
     }
   },
 
+  // 把解压结果里带字面反斜杠的扁平条目名归位为真实目录层级（幂等）。
+  // 背景：Windows 写入器（Compress-Archive 等）打的 zip 条目用反斜杠分隔，
+  // Apple unzip 对 DOS 宿主标记的包会告警但按层级正常解出；对其他宿主标记则
+  // 解成 "models\encoder.onnx" 这类扁平名（目录条目 "models\" 则解成空文件）。
+  // 本函数只处理扁平名的情况，正常解压结果是空操作。仅 macOS 分支调用。
+  _normalizeBackslashNames(root) {
+    const walk = (dir) => {
+      let names = []
+      try { names = fs.readdirSync(dir) } catch (_) { return }
+      // 先递归子目录、再处理本层：移动怪名目录前其内容已先行归位
+      for (const name of names) {
+        try {
+          if (fs.lstatSync(path.join(dir, name)).isDirectory()) {
+            walk(path.join(dir, name))
+          }
+        } catch (_) {}
+      }
+      // 目录标记条目（"models\"）最后处理：此刻真实目录多半已由文件条目归位建立
+      const ordered = [...names].sort(
+        (a, b) => Number(a.endsWith('\\')) - Number(b.endsWith('\\'))
+      )
+      for (const name of ordered) {
+        if (!name.includes('\\')) continue
+        const src = path.join(dir, name)
+        // 目标必须去掉尾部分隔符：path.join 会保留 "models/" 的尾斜杠，
+        // 而带尾斜杠的目标会让 rename 对文件源报 ENOENT
+        const target = path
+          .join(dir, name.replace(/\\/g, '/'))
+          .replace(/\/+$/, '')
+        try {
+          if (fs.existsSync(target)) {
+            // 真实层级已存在（同一压缩包的内容已按层级解出），
+            // 怪名条目只是重复/空壳，清掉
+            fs.rmSync(src, { recursive: true, force: true })
+          } else {
+            fs.mkdirSync(path.dirname(target), { recursive: true })
+            if (fs.lstatSync(src).isDirectory()) {
+              fs.renameSync(src, target)
+            } else {
+              // "models\" 目录标记被解成了空文件：补建真实目录并清掉标记
+              fs.mkdirSync(target, { recursive: true })
+              fs.rmSync(src, { force: true })
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    walk(root)
+  },
+
   // 主流程：下载平台 native zip + 校验 + 解压（临时目录）+ 拷贝到数据目录 + 复检。
-  // 直接下载 GitHub Release 上的 native-{win,mac}.zip（github 域名经 _applyGhProxy
-  // 固定走 v6.gh-proxy.org 加速），zip 顶层含 native/ 目录，解压即还原结构。
+  // 直接下载 GitHub Release 上的 native-{win,mac}.zip（github 域名经 _ghProxyCandidates
+  // 走加速镜像，失败自动轮换），zip 顶层含 native/ 目录，解压即还原结构。
+  // 下载带断点续传：临时文件名固定（不带时间戳），失败后用户再次点击可从 .part 续传。
   // onProgress({ phase, percent, loaded, total }) -> Promise<{ ok, error? }>
   async nativeDownload(onProgress, hostIndex) {
     const cfg = this._nativeConfig()
@@ -880,15 +1188,24 @@ window.services = {
       this._ocrAddon = null
     }
     const zipName = process.platform === 'darwin' ? 'native-mac.zip' : 'native-win.zip'
-    const tmpZip = path.join(os.tmpdir(), `f-provider-${zipName}-${Date.now()}.zip`)
+    // 固定文件名：使 .part 续传缓存可跨「失败 → 重试」复用
+    const tmpZip = path.join(os.tmpdir(), `f-provider-dl-${zipName}`)
     const workDir = path.join(os.tmpdir(), `f-provider-extract-${Date.now()}`)
+    // 标记下载是否完整成功：决定 finally 中保留还是清理 .part 续传缓存
+    let downloadOk = false
     try {
       fs.mkdirSync(workDir, { recursive: true })
+      // 清理历次下载遗留的临时残骸（旧版带时间戳的 zip、异常退出未清的解压目录），
+      // 排除本次刚创建的 workDir
+      this._cleanupLegacyTemp('f-provider-native-')
+      this._cleanupLegacyTemp('f-provider-extract-', [workDir])
 
       // 1) 下载阶段：github.com URL 经 gh-proxy 加速，其余域名直连。
       if (onProgress) onProgress({ phase: 'downloading', percent: 0, loaded: 0, total: 0 })
-      const downloadUrl = await this._applyGhProxy(cfg.downloadUrl, hostIndex, signal)
-      await this._downloadFile(downloadUrl, tmpZip, onProgress, undefined, signal)
+      const downloadUrls = await this._ghProxyCandidates(cfg.downloadUrl, hostIndex, signal)
+      // 候选地址数组：首个失败自动轮换其余镜像/直连（含断点续传与完整性校验）
+      await this._downloadFile(downloadUrls, tmpZip, onProgress, undefined, signal)
+      downloadOk = true
 
       // 2) 可选 sha256 校验
       if (cfg.sha256) {
@@ -927,6 +1244,12 @@ window.services = {
     } finally {
       this._nativeSignal = null
       try { fs.unlinkSync(tmpZip) } catch (_) {}
+      // 下载成功（zip 已就位）→ 清掉续传缓存与对应 ETag；
+      // 下载失败/中断 → 保留 .part，用户再次点击时可从断点续传。
+      if (downloadOk) {
+        this._discardPart(tmpZip + '.part')
+        if (this._resumeETags) delete this._resumeETags[tmpZip + '.part']
+      }
       try { fs.rmSync(workDir, { recursive: true, force: true }) } catch (_) {}
     }
   },
@@ -1261,22 +1584,22 @@ setTranslateSettings(provider, data) {
   window.ztools.dbStorage.setItem('translate.' + provider, data)
 },
 
-// 读某 OCR provider 的设置（合并默认值）。现有 ocr 无配置，
-// ai-ocr 与 ai-latex-ocr 复用宿主 AI 视觉模型，需模型选择与 prompt 模板（不存密钥）。
+// 读某 OCR provider 的设置（合并默认值）。现有 ocr 无配置；
+// ai-ocr 为统一 AI 视觉模型设置（识图 / 公式 / 表格共用同一个模型，提示词内置不落盘）。
 getOcrSettings(provider) {
   const defaults = {
-    'ai-ocr': {
-      model: '',
-      systemPrompt: '识别图片中的所有文字，按原文逐行输出，只输出识别到的文字，不要解释或附加说明。'
-    },
-    'ai-latex-ocr': {
-      model: '',
-      systemPrompt: '识别图片中的数学公式并输出对应的 LaTeX 源码。只输出 LaTeX 代码，不要用 $ 或 $$ 包裹，不要解释或附加说明。'
-    }
+    'ai-ocr': { model: '' }
   }
   const base = defaults[provider] || {}
   const stored = window.ztools.dbStorage.getItem('ocr.' + provider) || {}
-  return Object.assign({}, base, stored)
+  const merged = Object.assign({}, base, stored)
+  // 旧版本迁移：公式识别曾有独立模型（ocr.ai-latex-ocr.model），未另选统一模型时沿用，
+  // 避免升级后已配置的公式模型丢失。
+  if (provider === 'ai-ocr' && !merged.model) {
+    const legacy = window.ztools.dbStorage.getItem('ocr.ai-latex-ocr')
+    if (legacy && legacy.model) merged.model = legacy.model
+  }
+  return merged
 },
 
 // 写某 OCR provider 的设置到 ztools.dbStorage。
@@ -1285,9 +1608,9 @@ setOcrSettings(provider, data) {
   window.ztools.dbStorage.setItem('ocr.' + provider, data)
 },
 
-// ─── 图床（AI 识图/公式识别的图片上传通道，可扩展）─────────────────────────
-// 配置存 dbStorage key 'ocr.image-host'，ai-ocr 与 ai-latex-ocr 共用。
-// 默认 enabled=true：升级即生效；关闭或上传失败由 ocrAi/latexAi 回退 base64 直传。
+// ─── 图床（AI 识别的图片上传通道，可扩展）─────────────────────────────────
+// 配置存 dbStorage key 'ocr.image-host'，AI 识图 / 公式 / 表格识别共用。
+// 默认 enabled=true：升级即生效；关闭或上传失败由 AI 识别回退 base64 直传。
 getImageHostSettings() {
   const defaults = { enabled: true, type: 'img-scdn' }
   const stored = window.ztools.dbStorage.getItem('ocr.image-host') || {}
@@ -1522,10 +1845,12 @@ async translateMicrosoft(text, from, to) {
   return { text: arr[0].translations[0].text, detectedFrom: from }
 },
 
-// ─── AI 翻译 / AI OCR（走宿主 ztools.ai）─────────────────────────────────
-// 复用宿主已配置的 AI 模型，本插件不存 apiKey/baseUrl，仅存模型选择与 prompt 模板。
+// ─── AI 翻译 / AI 识别（走宿主 ztools.ai）─────────────────────────────────
+// 复用宿主已配置的 AI 模型，本插件不存 apiKey/baseUrl，仅存模型选择。
+// AI 识别（识图 / 公式 / 表格）共用同一个视觉模型（ocr.ai-ocr.model），
+// 提示词内置（不落盘、不可修改），按识别类型各自优化。
 // ztools.ai 非流式返回 { content, reasoning_content? }；system 提示须放进 messages[0]。
-// 注意：handler 内 this 不是 services，故这两个方法经 window.services.xxx 调用时，
+// 注意：handler 内 this 不是 services，故这些方法经 window.services.xxx 调用时，
 // 内部若要读配置须用 this.getTranslateSettings / this.getOcrSettings（与其它翻译方法一致）。
 
 // AI 翻译：input { text, from?, to? } -> { text, detectedFrom? }
@@ -1548,101 +1873,107 @@ async translateAi(text, from, to) {
   return { text: out, detectedFrom: from }
 },
 
-// AI OCR：input { image, lang? } -> { text, blocks?, confidence? }
-// image 可为 本地路径 / data URI / http(s) URL：本地路径经 readFileAsDataURL 转 data URI 后传入。
-// 必须选择支持视觉的模型，宿主不识别「视觉模型」概念，纯文本模型会由远端报错透传。
-async ocrAi(image, lang) {
-  const { model, systemPrompt } = this.getOcrSettings('ai-ocr')
-  if (!model) throw new Error('AI 识图未选择模型，请在「翻译/OCR 提供商」设置页选择支持视觉的模型')
-  if (!image) throw new Error('AI 识图未提供图片')
-  console.debug('[ai-ocr] start', { model, lang: lang || null, src: image.slice(0, 24) + (image.length > 24 ? '…(' + image.length + ')' : '') })
-  // 先走图床（开启时）拿可访问 URL，省 token 且防大图 base64 截断；
-  // 关闭 / 未知类型 / 上传失败时 uploadImage 返回 null，回退本地路径转 data URI。
+// AI 识别统一取图：先走图床（开启时）拿可访问 URL，省 token 且防大图 base64 截断；
+// 关闭 / 未知类型 / 上传失败时回退——本地路径转 data URI，data URI / http(s) URL 原样透传。
+async _aiVisionImageUrl(image, tag) {
   let imageUrl = await this.uploadImage(image)
   if (!imageUrl) {
     if (!/^https?:\/\//i.test(image) && !/^data:/i.test(image)) {
       imageUrl = this.readFileAsDataURL(image)
-      console.debug('[ai-ocr] image-host miss → local-path data URI', { dataUriLen: imageUrl.length })
+      console.debug('[' + tag + '] image-host miss → local-path data URI', { dataUriLen: imageUrl.length })
     } else {
       imageUrl = image
-      console.debug('[ai-ocr] image-host miss → input passthrough', { kind: /^data:/i.test(image) ? 'data-uri' : 'http' })
+      console.debug('[' + tag + '] image-host miss → input passthrough', { kind: /^data:/i.test(image) ? 'data-uri' : 'http' })
     }
   } else {
-    console.debug('[ai-ocr] image-host hit', { urlLen: imageUrl.length })
+    console.debug('[' + tag + '] image-host hit', { urlLen: imageUrl.length })
   }
+  return imageUrl
+},
+
+// AI 识别公共流程：统一取模型 → 图床取图 → 调宿主 ztools.ai 视觉对话 → 返回文本。
+// promptKey: AI_VISION_PROMPTS 的 key（text / latex / table）；tag 用于日志前缀。
+async _aiVisionRecognize(image, promptKey, userText, tag, emptyError) {
+  const { model } = this.getOcrSettings('ai-ocr')
+  if (!model) throw new Error('AI 识别未选择模型，请在「渠道」页「AI 识别」中选择支持视觉的模型')
+  if (!image) throw new Error('AI 识别未提供图片')
+  console.debug('[' + tag + '] start', { model, prompt: promptKey, src: image.slice(0, 24) + (image.length > 24 ? '…(' + image.length + ')' : '') })
+  const imageUrl = await this._aiVisionImageUrl(image, tag)
   const t0 = Date.now()
   const res = await window.ztools.ai({
     model,
     messages: [
-      { role: 'system', content: systemPrompt || '识别图片中的所有文字，只输出识别到的文字。' },
+      { role: 'system', content: AI_VISION_PROMPTS[promptKey] },
       {
         role: 'user',
         content: [
-          { type: 'text', text: lang ? `请识别这张图片中的文字（语言：${lang}）。` : '请识别这张图片中的所有文字。' },
+          { type: 'text', text: userText },
           { type: 'image_url', image_url: { url: imageUrl, detail: 'high' } }
         ]
       }
     ]
   })
   const out = (res && res.content ? String(res.content) : '').trim()
-  console.debug('[ai-ocr] ai done', { ms: Date.now() - t0, contentLen: out.length })
-  if (!out) throw new Error('AI 识图返回为空，请确认所选模型支持视觉输入')
+  console.debug('[' + tag + '] ai done', { ms: Date.now() - t0, contentLen: out.length })
+  if (!out) throw new Error(emptyError)
+  return out
+},
+
+// AI 识图：input { image, lang? } -> { text, blocks?, confidence? }
+// image 可为 本地路径 / data URI / http(s) URL；必须选择支持视觉的模型，
+// 宿主不识别「视觉模型」概念，纯文本模型会由远端报错透传。
+async ocrAi(image, lang) {
+  const out = await this._aiVisionRecognize(
+    image,
+    'text',
+    lang ? `请识别这张图片中的文字（语言：${lang}）。` : '请识别这张图片中的所有文字。',
+    'ai-ocr',
+    'AI 识图返回为空，请确认所选模型支持视觉输入'
+  )
   return { text: out }
 },
 
 // AI 公式识别：input { image } -> { latex }
-// 复用宿主 AI 视觉模型（与 ocrAi 同机制），但走独立的 ai-latex-ocr 配置块
-// （独立 model + systemPrompt，prompt 要求输出 LaTeX 源码）。
-// image 可为 本地路径 / data URI / http(s) URL：本地路径经 readFileAsDataURL 转 data URI 后传入。
+// 与 ocrAi 共用统一视觉模型，提示词内置（要求输出 LaTeX 源码）。
 // 防御性剔除 AI 可能误加的 markdown 代码块围栏与 $/$$ 包裹，保证 KaTeX 可直接渲染。
 async latexAi(image) {
-  const { model, systemPrompt } = this.getOcrSettings('ai-latex-ocr')
-  if (!model) throw new Error('AI 公式识别未选择模型，请在「翻译/OCR 提供商」设置页选择支持视觉的模型')
-  if (!image) throw new Error('AI 公式识别未提供图片')
-  console.debug('[ai-latex] start', { model, src: image.slice(0, 24) + (image.length > 24 ? '…(' + image.length + ')' : '') })
-  // 先走图床（开启时）拿可访问 URL；关闭/失败回退本地路径转 data URI（与 ocrAi 一致）。
-  let imageUrl = await this.uploadImage(image)
-  if (!imageUrl) {
-    if (!/^https?:\/\//i.test(image) && !/^data:/i.test(image)) {
-      imageUrl = this.readFileAsDataURL(image)
-      console.debug('[ai-latex] image-host miss → local-path data URI', { dataUriLen: imageUrl.length })
-    } else {
-      imageUrl = image
-      console.debug('[ai-latex] image-host miss → input passthrough', { kind: /^data:/i.test(image) ? 'data-uri' : 'http' })
-    }
-  } else {
-    console.debug('[ai-latex] image-host hit', { urlLen: imageUrl.length })
-  }
-  const t0 = Date.now()
-  const res = await window.ztools.ai({
-    model,
-    messages: [
-      { role: 'system', content: systemPrompt || '识别图片中的数学公式并输出对应的 LaTeX 源码。只输出 LaTeX 代码，不要用 $ 或 $$ 包裹，不要解释或附加说明。' },
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: '请识别这张图片中的数学公式并输出 LaTeX 源码。' },
-          { type: 'image_url', image_url: { url: imageUrl, detail: 'high' } }
-        ]
-      }
-    ]
-  })
-  let out = (res && res.content ? String(res.content) : '').trim()
-  console.debug('[ai-latex] ai done', { ms: Date.now() - t0, contentLen: out.length })
-  if (!out) throw new Error('AI 公式识别返回为空，请确认所选模型支持视觉输入')
-  const before = out.length
-  out = this._stripLatexFencing(out)
-  console.debug('[ai-latex] stripped fencing', { before, after: out.length })
-  return { latex: out }
+  const out = await this._aiVisionRecognize(
+    image,
+    'latex',
+    '请识别这张图片中的数学公式并输出 LaTeX 源码。',
+    'ai-latex',
+    'AI 公式识别返回为空，请确认所选模型支持视觉输入'
+  )
+  const latex = this._stripLatexFencing(out)
+  console.debug('[ai-latex] stripped fencing', { before: out.length, after: latex.length })
+  return { latex }
 },
 
-// 剔除 AI 输出常见的 markdown 代码块围栏与 $/$$ 包裹，得到纯净 LaTeX 源码。
-// 处理：```latex\n...\n``` / ```\n...\n``` 围栏；首尾的 $$...$$ / $...$ 包裹。
-_stripLatexFencing(s) {
+// AI 表格识别：input { image } -> { table }（Markdown 表格源码）
+// 与 ocrAi 共用统一视觉模型，提示词内置（要求输出 Markdown 表格）。
+// 剔除 AI 可能误加的 markdown 代码块围栏，便于直接解析渲染。
+async tableAi(image) {
+  const out = await this._aiVisionRecognize(
+    image,
+    'table',
+    '请识别这张图片中的表格并输出 Markdown 表格。',
+    'ai-table',
+    'AI 表格识别返回为空，请确认所选模型支持视觉输入'
+  )
+  return { table: this._stripCodeFence(out) }
+},
+
+// 剔除 AI 输出常见的 markdown 代码块围栏（```lang\n...\n``` / ```\n...\n```）。
+_stripCodeFence(s) {
   let t = String(s || '').trim()
-  // ```lang\n...\n``` 或 ```\n...\n```
   const fence = t.match(/^```[a-zA-Z]*\s*\n([\s\S]*?)\n```$/)
   if (fence) t = fence[1].trim()
+  return t
+},
+
+// 剔除 AI 输出的代码块围栏与 $/$$ 包裹，得到纯净 LaTeX 源码。
+_stripLatexFencing(s) {
+  let t = this._stripCodeFence(s)
   // 首尾 $$...$$
   if (t.startsWith('$$') && t.endsWith('$$')) t = t.slice(2, -2).trim()
   // 首尾 $...$（避免误伤 $ 内部含 $ 的情形：仅当首尾各恰好一个 $ 时剥离）

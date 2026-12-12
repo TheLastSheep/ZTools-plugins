@@ -1,7 +1,7 @@
 {
   "description": "永久免费-快速对软件分类, 快速 打开/批量打开 文件夹/应用/ZTools 插件/网址 支持插件别名 支持对应用集中管理(文件/文件夹/ZTools 插件/网址) 闪电启动,音速启动,通过分类",
   "author": "xiaou",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "logo": "logo.png",
   "preload": "preload/main.cjs",
   "main": "dist/index.html",

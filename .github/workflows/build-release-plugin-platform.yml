@@ -9,6 +9,10 @@ on:
       runner:
         required: true
         type: string
+      cc_switch_sidecar:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -53,7 +57,21 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      # cc-switch 的 ZIP 只在 linux runner 上打包，但用户下载的是同一个包，
+      # 所以必须把三个 runner 预编译好的 sidecar 一起放进 preload/bin。
+      - name: Download prebuilt Rust sidecars
+        if: inputs.cc_switch_sidecar
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cc-switch-sidecar-*
+          path: plugins/ztools-cc-switch/preload/bin
+          merge-multiple: true
+
       - name: Build plugins
+        env:
+          # 让 verify-dist 真的校验四个平台的 sidecar 都在 dist 里，
+          # 少一个就构建失败，而不是发一个 Windows 用户用不了的包。
+          CC_SWITCH_UNIVERSAL_BUILD: ${{ inputs.cc_switch_sidecar && '1' || '0' }}
         run: node scripts/build-plugins.js
 
       - name: Upload plugin packages

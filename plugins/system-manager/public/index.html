@@ -219,8 +219,8 @@
               <div class="hw-monitor-card-head">
                 <h4 class="hw-monitor-chip-title" id="hw-mem-chip-title">系统内存</h4>
                 <div class="hw-monitor-badges-group">
-                  <span class="hw-monitor-badge badge-unified">Unified</span>
-                  <span class="hw-monitor-badge badge-swap" id="hw-mem-badge-swap">交换 0 GB</span>
+                  <span class="hw-monitor-badge badge-unified" id="hw-mem-badge-unified">内存</span>
+                  <span class="hw-monitor-badge badge-swap" id="hw-mem-badge-swap">交换 —</span>
                 </div>
               </div>
 
@@ -236,7 +236,7 @@
                   </svg>
                   <div class="hw-donut-center-info">
                     <strong class="hw-donut-large-val" id="hw-mem-free-gb">-- GB</strong>
-                    <span class="hw-donut-sub-label" id="hw-mem-total-sub">可用空间 (总共 32 GB)</span>
+                    <span class="hw-donut-sub-label" id="hw-mem-total-sub">可用空间</span>
                   </div>
                 </div>
                 <div class="hw-donut-legend">
@@ -271,14 +271,14 @@
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">⚡</span> 压力</div>
                     <strong class="hw-subcard-val text-amber" id="hw-mem-pressure">--%</strong>
                   </div>
-                  <p class="hw-subcard-tip">考虑退出一些不重要的应用，释放 Mac 内存压力。</p>
+                  <p class="hw-subcard-tip">考虑退出一些不重要的应用，释放内存压力。</p>
                 </div>
                 <div class="hw-subcard">
                   <div class="hw-subcard-head">
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">💾</span> 交换文件</div>
                     <strong class="hw-subcard-val text-white" id="hw-mem-swap">-- GB</strong>
                   </div>
-                  <p class="hw-subcard-tip">驱动器上的空间可以帮助您优化 Mac 的内存性能。</p>
+                  <p class="hw-subcard-tip">交换文件借用驱动器空间，缓解物理内存不足。</p>
                 </div>
               </div>
 
@@ -297,8 +297,8 @@
             <!-- 卡片 3: 显卡与显存图形引擎卡片 -->
             <div class="hw-monitor-card hw-card-gpu" id="hw-card-gpu">
               <div class="hw-monitor-card-head">
-                <h4 class="hw-monitor-chip-title" id="hw-gpu-title">显存与图形引擎</h4>
-                <div class="hw-monitor-badge" id="hw-gpu-badge">Metal 4</div>
+                <h4 class="hw-monitor-chip-title" id="hw-gpu-title">图形处理器</h4>
+                <div class="hw-monitor-badge" id="hw-gpu-badge">GPU</div>
               </div>
 
               <!-- 显存分配甜甜圈环形图 -->
@@ -310,7 +310,7 @@
                   </svg>
                   <div class="hw-donut-center-info">
                     <strong class="hw-donut-large-val text-emerald" id="hw-gpu-free-gb">-- GB</strong>
-                    <span class="hw-donut-sub-label" id="hw-gpu-total-sub">共享显存池余量</span>
+                    <span class="hw-donut-sub-label" id="hw-gpu-total-sub">显存余量</span>
                   </div>
                 </div>
                 <div class="hw-donut-legend">
@@ -324,8 +324,8 @@
                   <div class="hw-legend-item">
                     <span class="hw-legend-dot dot-purple"></span>
                     <div class="hw-legend-data">
-                      <span class="hw-legend-title">Metal 架构</span>
-                      <strong id="hw-gpu-val-metal">Metal 4 硬件加速</strong>
+                      <span class="hw-legend-title">图形架构</span>
+                      <strong id="hw-gpu-val-metal">硬件加速</strong>
                     </div>
                   </div>
                   <div class="hw-legend-item">
@@ -345,14 +345,14 @@
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">🎮</span> 图形负荷</div>
                     <strong class="hw-subcard-val text-emerald" id="hw-gpu-util">--%</strong>
                   </div>
-                  <p class="hw-subcard-tip">Metal 硬件加速处于最佳工况，视网膜渲染帧率稳定。</p>
+                  <p class="hw-subcard-tip">反映图形引擎当前的渲染负载与工况。</p>
                 </div>
                 <div class="hw-subcard">
                   <div class="hw-subcard-head">
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">⚙️</span> 图形引擎</div>
-                    <strong class="hw-subcard-val text-white" id="hw-gpu-family">Metal 4</strong>
+                    <strong class="hw-subcard-val text-white" id="hw-gpu-family">图形引擎</strong>
                   </div>
-                  <p class="hw-subcard-tip">统一内存架构零拷贝共享显存，延迟极低按需供给。</p>
+                  <p class="hw-subcard-tip">显示当前显卡的图形加速引擎家族。</p>
                 </div>
               </div>
 
@@ -368,11 +368,11 @@
               </div>
             </div>
 
-            <!-- 卡片 4: 硬盘空间卡片 (Macintosh HD) -->
+            <!-- 卡片 4: 硬盘空间卡片 -->
             <div class="hw-monitor-card hw-card-disk" id="hw-card-disk">
               <div class="hw-monitor-card-head">
-                <h4 class="hw-monitor-chip-title" id="hw-disk-title">Macintosh HD</h4>
-                <div class="hw-monitor-badge">APFS</div>
+                <h4 class="hw-monitor-chip-title" id="hw-disk-title">本地磁盘</h4>
+                <div class="hw-monitor-badge" id="hw-disk-fs">—</div>
               </div>
 
               <!-- 甜甜圈图与右侧分类统计 -->
@@ -389,9 +389,9 @@
                     <circle class="hw-donut-seg" id="hw-disk-seg-other" cx="50" cy="50" r="38" stroke="#94a3b8" />
                   </svg>
                   <div class="hw-donut-center">
-                    <strong class="hw-donut-big-val" id="hw-disk-avail">417.99 GB</strong>
+                    <strong class="hw-donut-big-val" id="hw-disk-avail">-- GB</strong>
                     <span class="hw-donut-avail-label">可用空间</span>
-                    <span class="hw-donut-total-label" id="hw-disk-total">(总共 994.61 GB)</span>
+                    <span class="hw-donut-total-label" id="hw-disk-total"></span>
                   </div>
                 </div>
 
@@ -442,22 +442,22 @@
                 </div>
               </div>
 
-              <!-- 双状态微卡片 (运行状况 99% + 理想温度 37℃) -->
+              <!-- 双状态微卡片 (运行状况 + 温度，采不到显示 —) -->
               <div class="hw-subcards-row">
                 <div class="hw-subcard">
                   <div class="hw-subcard-head">
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">🤍</span> 运行状况</div>
-                    <strong class="hw-subcard-val text-white" id="hw-disk-health-val">99%</strong>
+                    <strong class="hw-subcard-val text-white" id="hw-disk-health-val">—</strong>
                   </div>
-                  <p class="hw-subcard-tip" id="hw-disk-health-desc">此驱动器状态良好，不过已经开始逐渐老化。</p>
+                  <p class="hw-subcard-tip" id="hw-disk-health-desc">需要管理员权限或专用探针才能读取 SMART 健康度。</p>
                 </div>
 
                 <div class="hw-subcard">
                   <div class="hw-subcard-head">
                     <div class="hw-subcard-title"><span class="hw-subcard-icon">🌡️</span> 温度</div>
-                    <strong class="hw-subcard-val text-white" id="hw-disk-temp-val">37℃</strong>
+                    <strong class="hw-subcard-val text-white" id="hw-disk-temp-val">—</strong>
                   </div>
-                  <p class="hw-subcard-tip" id="hw-disk-temp-desc">当前温度在理想工作温度范围内。</p>
+                  <p class="hw-subcard-tip" id="hw-disk-temp-desc">该盘未暴露温度传感器读数。</p>
                 </div>
               </div>
 

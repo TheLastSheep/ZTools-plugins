@@ -173,6 +173,7 @@ function createUsageImportManager(options = {}) {
   }
   const statePath = path.join(dataDir, 'usage-import-state.json')
   const run = options.execFile || execFile
+  const sidecar = options.sidecar || null
   let syncQueue = Promise.resolve()
 
   function serializeSync(task) { const next = syncQueue.then(task, task); syncQueue = next.catch(() => {}); return next }
@@ -207,13 +208,32 @@ function createUsageImportManager(options = {}) {
     return parsed ? [parsed] : []
   }
 
+  // sidecar 单次响应有输出上限，整表拉取必须分页；CLI 路径没有这个约束，保持原样。
+  // time_created 可能重复，加 id 兜底才能保证分页不重不漏。
+  async function readOpenCodeMessageRows() {
+    const orderBy = ' ORDER BY time_created, id'
+    if (!(sidecar && typeof sidecar.isAvailable === 'function' && sidecar.isAvailable())) {
+      const { stdout } = await run('sqlite3', ['-readonly', '-json', roots.opencodeDb, `SELECT id,session_id,data FROM message${orderBy};`], { timeout: 15000, maxBuffer: 64 * 1024 * 1024 })
+      return JSON.parse(stdout || '[]')
+    }
+    const pageSize = 2000
+    const maxPages = 100
+    const rows = []
+    for (let page = 0; page < maxPages; page += 1) {
+      const sql = `SELECT id,session_id,data FROM message${orderBy} LIMIT ${pageSize} OFFSET ${page * pageSize};`
+      const batch = await sidecar.querySqlite(roots.opencodeDb, sql, { maxRows: pageSize, maxOutputBytes: 32 * 1024 * 1024, timeoutMs: 20000 })
+      if (!Array.isArray(batch) || !batch.length) return rows
+      rows.push(...batch)
+      if (batch.length < pageSize) return rows
+    }
+    throw new Error(`OpenCode 消息表超过 ${pageSize * maxPages} 行，已停止读取以免无界占用内存`)
+  }
+
   async function parseOpenCodeDb(force, state, nextState) {
     if (!fs.existsSync(roots.opencodeDb)) return { entries: [], scanned: 0, changed: 0 }
     const key = `sqlite:${roots.opencodeDb}`; const value = await signature(roots.opencodeDb)
     if (!force && state.files[key] === value) return { entries: [], scanned: 1, changed: 0 }
-    const sql = "SELECT id,session_id,data FROM message ORDER BY time_created;"
-    const { stdout } = await run('sqlite3', ['-readonly', '-json', roots.opencodeDb, sql], { timeout: 15000, maxBuffer: 64 * 1024 * 1024 })
-    const rows = JSON.parse(stdout || '[]'); const entries = []
+    const rows = await readOpenCodeMessageRows(); const entries = []
     for (const row of rows) {
       let data
       try { data = JSON.parse(row.data) } catch { continue }

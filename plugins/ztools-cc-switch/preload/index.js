@@ -144,11 +144,11 @@ const s3Sync = createS3SyncManager({ backupManager, storage: ztoolsStorage, secr
 authManager = createAuthManager({ storage: ztoolsStorage, secretCodec, fetchImpl: outboundFetch })
 const balanceManager = createBalanceManager({ fetchImpl: outboundFetch, resolveAuth: async (provider) => provider.authProvider ? authManager.getValidToken(provider.authProvider, provider.authAccountId) : ({ token: provider.apiKey }) })
 const subscriptionManager = createSubscriptionManager({ homeDir: configManager.getHomeDir(), authManager, fetchImpl: outboundFetch })
-const sessionManager = createSessionManager({ homeDir: configManager.getHomeDir(), dataDir })
+const sessionManager = createSessionManager({ homeDir: configManager.getHomeDir(), dataDir, sidecar })
 const codexHistoryManager = createCodexHistoryManager({ homeDir: configManager.getHomeDir(), dataDir, sidecar })
 const workspaceManager = createWorkspaceManager({ homeDir: configManager.getHomeDir(), dataDir })
 const envManager = createEnvManager({ homeDir: configManager.getHomeDir(), dataDir })
-const usageImportManager = createUsageImportManager({ homeDir: configManager.getHomeDir(), dataDir, activityStore })
+const usageImportManager = createUsageImportManager({ homeDir: configManager.getHomeDir(), dataDir, activityStore, sidecar })
 routerManager = createRouterManager({
   dataDir,
   activityStore,

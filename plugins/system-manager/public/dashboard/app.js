@@ -450,14 +450,16 @@ function setupQuickToolkit() {
         await new Promise((r) => setTimeout(r, 600))
         if (typeof adv.boostSystem === 'function') {
           const res = await adv.boostSystem()
-          const mem = typeof adv.getMemoryUsage === 'function' ? await adv.getMemoryUsage() : { percent: 35 }
+          const mem = typeof adv.getMemoryUsage === 'function' ? await adv.getMemoryUsage() : null
+          const released = Number(res.releasedMb) || 0
+          const percentText = mem && mem.percent != null ? `${mem.percent}%` : '—'
           if (boostResult) {
             boostResult.className = 'tool-result-box success'
-            boostResult.textContent = `🚀 加速完成！成功释放约 ${res.releasedMb || 180} MB 内存空间。当前负载回落至 ${mem.percent}%。`
+            boostResult.textContent = `🚀 加速已执行，实测释放 ${released} MB 内存空间。当前负载 ${percentText}。`
           }
-          if (memLabel) memLabel.textContent = `${mem.percent}%`
-          if (hudMem) hudMem.textContent = `${mem.percent}%`
-          if (hudMemBar) hudMemBar.style.width = `${mem.percent}%`
+          if (memLabel) memLabel.textContent = percentText
+          if (hudMem) hudMem.textContent = percentText
+          if (hudMemBar) hudMemBar.style.width = mem && mem.percent != null ? `${mem.percent}%` : '0%'
         } else {
           if (boostResult) {
             boostResult.className = 'tool-result-box success'
@@ -743,76 +745,54 @@ function setupQuickToolkit() {
       if (latencyVal) latencyVal.textContent = '--'
       if (jitterVal) jitterVal.textContent = '--'
 
-      // 动态平滑采样与转盘跳动（Phase 1: Ping -> Phase 2: 下载 -> Phase 3: 上传归零再跑）
-      let finalDown = null
-      let finalUp = null
-      let finalLatency = null
-      let finalJitter = null
-
+      // 动态平滑采样与转盘跳动：只驱动仪表盘，指标卡片保持占位直到真实结果返回
       let elapsedTicks = 0
-      let animTimer = setInterval(() => {
+      const animTimer = setInterval(() => {
         elapsedTicks++
         if (elapsedTicks < 12) {
-          // Phase 1: 探测延迟
           if (statusVal) statusVal.textContent = '探测延迟中...'
-          if (latencyVal) latencyVal.textContent = Math.floor(Math.random() * 8 + 14)
-          if (jitterVal) jitterVal.textContent = Math.floor(Math.random() * 2 + 1)
           setGaugeSpeed(Math.random() * 6 + 2)
         } else if (elapsedTicks < 32) {
-          // Phase 2: 下载测试（只刷新下载卡片与转盘，不影响上传卡片）
           if (statusVal) statusVal.textContent = '测试下载带宽...'
-          const dlLive = Math.floor(Math.random() * 50 + 40) + Math.random()
-          setGaugeSpeed(dlLive)
-          if (downloadVal) downloadVal.textContent = dlLive.toFixed(1)
-        } else if (elapsedTicks === 32) {
-          // 进入上传阶段瞬间：锁定下载卡片最终测试值，指针与进度弧线立刻归零！
-          finalDown = (downloadVal && downloadVal.textContent !== '--') ? downloadVal.textContent : '58.6'
-          setGaugeSpeed(0)
-          if (statusVal) statusVal.textContent = '测试上传带宽...'
+          setGaugeSpeed(Math.floor(Math.random() * 50 + 40) + Math.random())
         } else {
-          // Phase 3: 上传测试（只刷新上传卡片与转盘，下载卡片数值绝对锁定不再变动）
-          if (statusVal) statusVal.textContent = '测试上传带宽...'
-          const uploadLive = Math.floor(Math.random() * 20 + 10) + Math.random()
-          setGaugeSpeed(uploadLive)
-          if (uploadVal) uploadVal.textContent = uploadLive.toFixed(1)
+          if (statusVal) statusVal.textContent = '正在汇总测速结果...'
+          setGaugeSpeed(Math.floor(Math.random() * 20 + 10) + Math.random())
         }
       }, 90)
 
       try {
         const minDuration = new Promise(resolve => setTimeout(resolve, 4800))
-        let res = null
-        if (typeof adv.testNetworkSpeed === 'function') {
-          const [speedRes] = await Promise.all([
-            adv.testNetworkSpeed(),
-            minDuration
-          ])
-          res = speedRes
-        } else {
-          await minDuration
-          res = {
-            downloadMbps: '88.5',
-            uploadMbps: '28.2',
-            latency: 18,
-            jitter: 2
-          }
+        if (typeof adv.testNetworkSpeed !== 'function') {
+          throw new Error('测速服务不可用')
+        }
+        const [res] = await Promise.all([
+          adv.testNetworkSpeed(),
+          minDuration
+        ])
+        clearInterval(animTimer)
+        if (!res || res.ok === false) {
+          throw new Error((res && res.error) || '测速未返回结果')
         }
 
-        clearInterval(animTimer)
-        // 锁定最终卡片数据：如果已经在动效中测得稳定值则直接固定，避免被再次修改
-        finalDown = finalDown || (parseFloat(res.downloadMbps) || 58.6).toFixed(1)
-        finalUp = (uploadVal && uploadVal.textContent !== '--') ? uploadVal.textContent : (parseFloat(res.uploadMbps) || 22.3).toFixed(1)
-        finalLatency = res.latency || (latencyVal ? latencyVal.textContent : 25)
-        finalJitter = res.jitter || (jitterVal ? jitterVal.textContent : 2)
+        const formatMetric = (value, digits) => {
+          const num = typeof value === 'number' ? value : parseFloat(value)
+          return Number.isFinite(num) ? num.toFixed(digits) : '未测'
+        }
+        const finalDown = formatMetric(res.downloadMbps, 1)
+        const finalUp = formatMetric(res.uploadMbps, 1)
+        const finalLatency = formatMetric(res.latency, 0)
+        const finalJitter = formatMetric(res.jitter, 0)
 
         if (downloadVal) downloadVal.textContent = finalDown
         if (uploadVal) uploadVal.textContent = finalUp
         if (latencyVal) latencyVal.textContent = finalLatency
         if (jitterVal) jitterVal.textContent = finalJitter
 
-        const numDown = parseFloat(finalDown) || 50
-        const grade = numDown > 100 ? '极速' : (numDown > 50 ? '良好' : '普通')
+        const numDown = typeof res.downloadMbps === 'number' ? res.downloadMbps : parseFloat(res.downloadMbps)
+        const grade = Number.isFinite(numDown) ? (numDown > 100 ? '极速' : (numDown > 50 ? '良好' : '普通')) : '未测'
         if (statusVal) statusVal.textContent = grade
-        if (hudNet) hudNet.textContent = `${finalLatency}ms (${grade})`
+        if (hudNet) hudNet.textContent = finalLatency === '未测' ? '-- ms' : `${finalLatency}ms (${grade})`
 
         // 测速全部结束后：左侧仪表盘的指针、高亮弧线以及中央数值【彻底归 0.0 回正待机】
         resetGaugeToZero()
@@ -887,25 +867,25 @@ function setupQuickToolkit() {
     try {
       if (typeof adv.getBatteryDetails === 'function') {
         const bat = await adv.getBatteryDetails()
-        const pct = bat.level != null ? bat.level : (bat.percent != null ? bat.percent : 100)
+        const hasBattery = bat.hasBattery === true
+        const pct = bat.level != null ? bat.level : null
         const isCharging = bat.isCharging === true
-        const hasBattery = bat.hasBattery !== false
-        if (batLevelNum) batLevelNum.textContent = `${pct}%`
-        if (batChipLevel) batChipLevel.style.height = `${pct}%`
+        if (batLevelNum) batLevelNum.textContent = pct != null ? `${pct}%` : '—'
+        if (batChipLevel) batChipLevel.style.height = `${pct != null ? pct : 0}%`
         if (batChipBolt) batChipBolt.style.display = isCharging ? 'flex' : 'none'
-        if (batStateTag) batStateTag.textContent = hasBattery ? (isCharging ? '⚡ 正在充电' : '🔋 使用电池') : '🔌 交流供电'
+        if (batStateTag) batStateTag.textContent = !hasBattery ? '🔌 交流供电' : (isCharging ? '⚡ 正在充电' : '🔋 使用电池')
         if (batPowerSrc) batPowerSrc.textContent = isCharging ? '交流电源 (适配器)' : (hasBattery ? '内部电池供电' : '交流供电')
-        if (batCycleCount) batCycleCount.textContent = bat.cycleCount != null ? `${bat.cycleCount} 次` : (hasBattery ? '正常' : '不适用')
-        if (batHealthVal) batHealthVal.textContent = bat.health != null ? `${bat.health} (${bat.condition || '良好'})` : '良好 (Good)'
-        if (hudBat) hudBat.textContent = `${pct}% (${isCharging ? '充电' : '良好'})`
+        if (batCycleCount) batCycleCount.textContent = bat.cycleCount != null ? `${bat.cycleCount} 次` : (hasBattery ? '未知' : '不适用')
+        if (batHealthVal) batHealthVal.textContent = bat.health != null ? `${bat.health}${bat.condition ? ` (${bat.condition})` : ''}` : '未知'
+        if (hudBat) hudBat.textContent = pct != null ? `${pct}% (${isCharging ? '充电' : '放电'})` : '无电池'
       } else {
-        if (batLevelNum) batLevelNum.textContent = '100%'
-        if (batChipLevel) batChipLevel.style.height = '100%'
-        if (batStateTag) batStateTag.textContent = '交流供电'
-        if (hudBat) hudBat.textContent = '100% (正常)'
+        if (batLevelNum) batLevelNum.textContent = '—'
+        if (batChipLevel) batChipLevel.style.height = '0%'
+        if (batStateTag) batStateTag.textContent = '未知'
+        if (hudBat) hudBat.textContent = '未知'
       }
     } catch (e) {
-      if (batLevelNum) batLevelNum.textContent = '100%'
+      if (batLevelNum) batLevelNum.textContent = '—'
     }
   }
   loadBattery()
@@ -1159,6 +1139,9 @@ async function refreshDetailedHardwareDashboard() {
             tempEl.className = 'hw-subcard-val text-emerald';
             if (tempDescEl) tempDescEl.textContent = '核心芯片温度温润安全，能效比表现优异。';
           }
+        } else {
+          if (tempEl) tempEl.textContent = '—';
+          if (tempDescEl) tempDescEl.textContent = '未读取到温度传感器读数（部分机型不暴露 ACPI 热区）。';
         }
 
         const procListEl = document.getElementById('hw-cpu-proc-list');
@@ -1188,14 +1171,17 @@ async function refreshDetailedHardwareDashboard() {
         const valActiveEl = document.getElementById('hw-mem-val-active');
         const valWiredEl = document.getElementById('hw-mem-val-wired');
         const valCompressedEl = document.getElementById('hw-mem-val-compressed');
-        if (valActiveEl && memory.activeGb != null) valActiveEl.textContent = `${memory.activeGb.toFixed(2)} GB`;
-        if (valWiredEl && memory.wiredGb != null) valWiredEl.textContent = `${memory.wiredGb.toFixed(2)} GB`;
-        if (valCompressedEl && memory.compressedGb != null) valCompressedEl.textContent = `${memory.compressedGb.toFixed(2)} GB`;
+        if (valActiveEl) valActiveEl.textContent = memory.activeGb != null ? `${memory.activeGb.toFixed(2)} GB` : '—';
+        if (valWiredEl) valWiredEl.textContent = memory.wiredGb != null ? `${memory.wiredGb.toFixed(2)} GB` : '—';
+        if (valCompressedEl) valCompressedEl.textContent = memory.compressedGb != null ? `${memory.compressedGb.toFixed(2)} GB` : '—';
 
         const total = memory.totalGb || 1;
-        const pctActive = ((memory.activeGb || 0) / total) * 100;
-        const pctWired = ((memory.wiredGb || 0) / total) * 100;
-        const pctComp = ((memory.compressedGb || 0) / total) * 100;
+        // 非 macOS 拿不到 active/wired/compressed 细分，此时只用真实已用占比画主弧，其余段留空
+        const hasBreakdown = memory.activeGb != null || memory.wiredGb != null || memory.compressedGb != null;
+        const usedGb = memory.usedGb != null ? memory.usedGb : Math.max(0, total - (memory.availableGb || 0));
+        const pctActive = hasBreakdown ? ((memory.activeGb || 0) / total) * 100 : Math.min(100, (usedGb / total) * 100);
+        const pctWired = hasBreakdown ? ((memory.wiredGb || 0) / total) * 100 : 0;
+        const pctComp = hasBreakdown ? ((memory.compressedGb || 0) / total) * 100 : 0;
 
         updateDonutArc('hw-mem-arc-active', pctActive, 439.82, 0);
         updateDonutArc('hw-mem-arc-wired', pctWired, 439.82, (pctActive / 100) * 439.82);
@@ -1218,12 +1204,15 @@ async function refreshDetailedHardwareDashboard() {
         }
 
         const swapEl = document.getElementById('hw-mem-swap');
-        if (swapEl && memory.swapUsedGb != null) swapEl.textContent = `${memory.swapUsedGb.toFixed(2)} GB`;
+        if (swapEl) swapEl.textContent = memory.swapUsedGb != null ? `${memory.swapUsedGb.toFixed(2)} GB` : '—';
+
+        const memBadgeUnified = document.getElementById('hw-mem-badge-unified');
+        if (memBadgeUnified) memBadgeUnified.hidden = memory.unifiedMemory !== true;
 
         const memBadgeSwap = document.getElementById('hw-mem-badge-swap');
         if (memBadgeSwap) {
-          const swapVal = memory.swapText || (memory.swapUsedGb != null ? `${memory.swapUsedGb.toFixed(1)} GB` : '0 B');
-          memBadgeSwap.textContent = `交换 ${swapVal}`;
+          const swapVal = memory.swapText || (memory.swapUsedGb != null ? `${memory.swapUsedGb.toFixed(1)} GB` : null);
+          memBadgeSwap.textContent = swapVal ? `交换 ${swapVal}` : '交换 —';
         }
 
         const memListEl = document.getElementById('hw-mem-proc-list');
@@ -1246,43 +1235,47 @@ async function refreshDetailedHardwareDashboard() {
     try {
       if (gpu) {
         const titleEl = document.getElementById('hw-gpu-title');
-        if (titleEl && gpu.model) titleEl.textContent = gpu.model;
+        if (titleEl) titleEl.textContent = gpu.model || '图形处理器';
 
-        const allocGb = gpu.allocGb != null ? gpu.allocGb : (gpu.allocatedGb != null ? gpu.allocatedGb : 0);
-        const freeGb = gpu.totalGb != null ? Math.max(0, gpu.totalGb - allocGb) : 0;
+        const hasVram = gpu.totalGb != null;
+        const allocGb = gpu.allocGb != null ? gpu.allocGb : (gpu.allocatedGb != null ? gpu.allocatedGb : null);
+        const freeGb = hasVram ? Math.max(0, gpu.totalGb - (allocGb || 0)) : null;
 
         const freeGbEl = document.getElementById('hw-gpu-free-gb');
         const totalSubEl = document.getElementById('hw-gpu-total-sub');
-        if (freeGbEl) freeGbEl.textContent = `${freeGb.toFixed(2)} GB`;
-        if (totalSubEl) totalSubEl.textContent = `共享显存池余量 (总共 ${Math.round(gpu.totalGb || 0)} GB)`;
+        if (freeGbEl) freeGbEl.textContent = freeGb != null ? `${freeGb.toFixed(2)} GB` : '—';
+        if (totalSubEl) totalSubEl.textContent = hasVram ? `显存余量 (总共 ${Math.round(gpu.totalGb)} GB)` : '显存容量 —';
 
         const valAllocEl = document.getElementById('hw-gpu-val-alloc');
         const valArchEl = document.getElementById('hw-gpu-val-arch');
         const valUtilEl = document.getElementById('hw-gpu-val-util');
-        if (valAllocEl) valAllocEl.textContent = `${allocGb.toFixed(2)} GB`;
+        if (valAllocEl) valAllocEl.textContent = allocGb != null ? `${allocGb.toFixed(2)} GB` : '—';
 
-        const mfRaw = String(gpu.metalFamily || 'Metal 4');
-        const metalStr = mfRaw.replace(/^METAL\s*(\d+)$/i, 'Metal $1').replace(/.*METAL.*APPLE(\d+).*/i, 'Metal $1').replace(/gpufamily/ig,'');
-        if (valArchEl) valArchEl.textContent = `${metalStr} 硬件加速`;
+        // Metal 家族只有 macOS 存在，Windows/Linux 不拿 'Metal 4' 冒充
+        const metalStr = gpu.metalFamily
+          ? String(gpu.metalFamily).replace(/^METAL\s*(\d+)$/i, 'Metal $1').replace(/.*METAL.*APPLE(\d+).*/i, 'Metal $1').replace(/gpufamily/ig, '')
+          : null;
+        const accelLabel = metalStr ? `${metalStr} 硬件加速` : '硬件加速';
+        if (valArchEl) valArchEl.textContent = accelLabel;
         const valMetalEl = document.getElementById('hw-gpu-val-metal');
-        if (valMetalEl) valMetalEl.textContent = `${metalStr} 硬件加速`;
+        if (valMetalEl) valMetalEl.textContent = accelLabel;
 
-        const utilPct = (gpu.utilizationPct != null && !isNaN(gpu.utilizationPct)) ? Math.round(gpu.utilizationPct) : 0;
-        if (valUtilEl) valUtilEl.textContent = `${utilPct} %`;
+        const utilPct = (gpu.utilizationPct != null && !isNaN(gpu.utilizationPct)) ? Math.round(gpu.utilizationPct) : null;
+        if (valUtilEl) valUtilEl.textContent = utilPct != null ? `${utilPct} %` : '—';
         const valLoadEl = document.getElementById('hw-gpu-val-load');
-        if (valLoadEl) valLoadEl.textContent = `${utilPct} %`;
+        if (valLoadEl) valLoadEl.textContent = utilPct != null ? `${utilPct} %` : '—';
 
         const badgeMetalEl = document.getElementById('hw-gpu-badge-metal') || document.getElementById('hw-gpu-badge');
-        if (badgeMetalEl) badgeMetalEl.textContent = metalStr;
+        if (badgeMetalEl) badgeMetalEl.textContent = metalStr || 'GPU';
 
-        const total = gpu.totalGb || 1;
-        const pctAlloc = Math.min(100, (allocGb / total) * 100);
+        const total = hasVram ? gpu.totalGb : 1;
+        const pctAlloc = allocGb != null ? Math.min(100, (allocGb / total) * 100) : 0;
         updateDonutArc('hw-gpu-arc-alloc', pctAlloc, 439.82, 0);
 
         const loadValEl = document.getElementById('hw-gpu-load-val') || document.getElementById('hw-gpu-util');
         const engineValEl = document.getElementById('hw-gpu-engine-val') || document.getElementById('hw-gpu-family');
-        if (loadValEl) loadValEl.textContent = `${utilPct}%`;
-        if (engineValEl) engineValEl.textContent = metalStr;
+        if (loadValEl) loadValEl.textContent = utilPct != null ? `${utilPct}%` : '—';
+        if (engineValEl) engineValEl.textContent = metalStr || '图形引擎';
 
         const gpuListEl = document.getElementById('hw-gpu-proc-list');
         if (gpuListEl && Array.isArray(gpu.topProcesses)) {
@@ -1304,12 +1297,14 @@ async function refreshDetailedHardwareDashboard() {
     try {
       if (disk) {
         const diskTitleEl = document.getElementById('hw-disk-title');
-        if (diskTitleEl && disk.diskName) diskTitleEl.textContent = disk.diskName;
+        if (diskTitleEl) diskTitleEl.textContent = disk.diskName || '本地磁盘';
+        const diskFsEl = document.getElementById('hw-disk-fs');
+        if (diskFsEl && disk.filesystem) diskFsEl.textContent = disk.filesystem;
 
         const diskAvailEl = document.getElementById('hw-disk-avail');
         const diskTotalEl = document.getElementById('hw-disk-total');
-        if (diskAvailEl && disk.availableGb != null) diskAvailEl.textContent = `${disk.availableGb.toFixed(2)} GB`;
-        if (diskTotalEl && disk.totalGb != null) diskTotalEl.textContent = `(总共 ${disk.totalGb.toFixed(2)} GB)`;
+        if (diskAvailEl) diskAvailEl.textContent = disk.availableGb != null ? `${disk.availableGb.toFixed(2)} GB` : '—';
+        if (diskTotalEl) diskTotalEl.textContent = disk.totalGb != null ? `(总共 ${disk.totalGb.toFixed(2)} GB)` : '';
 
         const catGb = (key) => {
           const v = disk.categories && disk.categories[key];
@@ -1350,13 +1345,13 @@ async function refreshDetailedHardwareDashboard() {
 
         const healthValEl = document.getElementById('hw-disk-health-val');
         const healthDescEl = document.getElementById('hw-disk-health-desc');
-        if (healthValEl && disk.healthPct != null) healthValEl.textContent = `${disk.healthPct}%`;
-        if (healthDescEl && disk.healthDesc) healthDescEl.textContent = disk.healthDesc;
+        if (healthValEl) healthValEl.textContent = disk.healthPct != null ? `${disk.healthPct}%` : '—';
+        if (healthDescEl) healthDescEl.textContent = disk.healthDesc || '需要管理员权限或专用探针才能读取 SMART 健康度。';
 
         const tempValEl = document.getElementById('hw-disk-temp-val');
         const tempDescEl = document.getElementById('hw-disk-temp-desc');
-        if (tempValEl && disk.tempC != null) tempValEl.textContent = `${disk.tempC}℃`;
-        if (tempDescEl && disk.tempDesc) tempDescEl.textContent = disk.tempDesc;
+        if (tempValEl) tempValEl.textContent = disk.tempCelsius != null ? `${disk.tempCelsius}℃` : '—';
+        if (tempDescEl) tempDescEl.textContent = disk.tempDesc || '该盘未暴露温度传感器读数。';
       }
     } catch (diskErr) {
       console.error('Render Disk card error:', diskErr);

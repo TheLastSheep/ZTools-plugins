@@ -9,6 +9,33 @@ const fsPromises = require('fs').promises
 const execPromise = util.promisify(exec)
 const execFilePromise = util.promisify(execFile)
 
+// execFile 直接传参，避免 `powershell -Command "..."` 的嵌套引号转义问题。
+// 路径一律经环境变量传入：`powershell -Command` 之后的附加参数会被拼进命令行重新解析，$args 拿不到。
+async function runPowerShell(script, timeoutMs = 4000, env = {}) {
+  let lastError = null
+  for (const shell of ['powershell.exe', 'pwsh']) {
+    try {
+      const { stdout } = await execFilePromise(shell, ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, ...env } })
+      return stdout
+    } catch (error) {
+      if (error.code === 'ENOENT') { lastError = error; continue }
+      throw error
+    }
+  }
+  throw lastError || new Error('未找到可用的 PowerShell')
+}
+
+async function isWindowsAdministrator() {
+  try {
+    const stdout = await runPowerShell(
+      '[Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent().IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
+    )
+    return /true/i.test(stdout)
+  } catch (e) {
+    return false
+  }
+}
+
 let hostApiRef = null
 
 let lastCpuTickSample = null
@@ -308,6 +335,62 @@ const wallpaperService = {
   }
 }
 
+// 采样窗口内累计真实字节数换算吞吐；取不到有效读数一律返回 null
+function measureDownloadMbps(url, sampleMs = 2000, hardTimeoutMs = 3200) {
+  return new Promise((resolve) => {
+    const start = Date.now()
+    let bytes = 0
+    let settled = false
+    let current = null
+    let hardTimer = null
+
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(hardTimer)
+      try { if (current) current.destroy() } catch (e) {}
+      resolve(value)
+    }
+
+    const toMbps = () => {
+      const durSec = (Date.now() - start) / 1000
+      // 传输耗时过短时数据被建连/首包开销主导，不构成吞吐读数
+      if (bytes <= 0 || durSec < 0.5) return null
+      return (bytes * 8) / durSec / (1024 * 1024)
+    }
+
+    const consume = (res) => {
+      res.on('data', (chunk) => {
+        bytes += chunk.length
+        if (Date.now() - start >= sampleMs) finish(toMbps())
+      })
+      res.on('end', () => finish(toMbps()))
+      res.on('error', () => finish(null))
+    }
+
+    const request = (target, onResponse) => {
+      current = https.get(target, { headers: { 'User-Agent': 'Mozilla/5.0' } }, onResponse)
+      current.on('error', () => finish(null))
+    }
+
+    hardTimer = setTimeout(() => finish(null), hardTimeoutMs)
+
+    request(url, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume()
+        request(res.headers.location, consume)
+        return
+      }
+      if (res.statusCode !== 200) {
+        res.resume()
+        finish(null)
+        return
+      }
+      consume(res)
+    })
+  })
+}
+
 const networkService = {
   async flushDns() {
     const platform = process.platform
@@ -328,7 +411,13 @@ const networkService = {
     const platform = process.platform
     try {
       if (platform === 'win32') {
-        await execPromise('netsh winsock reset && ipconfig /renew')
+        // `ipconfig /renew` 普通用户可执行；`netsh winsock reset` 必须管理员。
+        // 未提权时先完成能做的事，并如实告知跳过了哪一步，而不是整体报错。
+        await execPromise('ipconfig /renew')
+        if (!(await isWindowsAdministrator())) {
+          return { ok: true, partial: true, requiresElevation: true, message: '已续订 IP 租约；重置 Winsock 需要管理员权限，已跳过' }
+        }
+        await execPromise('netsh winsock reset')
       } else if (platform === 'darwin') {
         await execPromise('dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null || true')
       } else {
@@ -363,76 +452,36 @@ const networkService = {
     for (const ep of testEndpoints) {
       const epStart = Date.now()
       try {
-        await new Promise((resolve) => {
+        const reached = await new Promise((resolve) => {
           const req = https.get(ep.url, { timeout: 3000 }, res => {
             res.on('data', () => {})
-            res.on('end', resolve)
+            res.on('end', () => resolve(true))
+            res.on('error', () => resolve(false))
           })
-          req.on('error', () => resolve())
-          req.on('timeout', () => { req.destroy(); resolve() })
+          req.on('error', () => resolve(false))
+          req.on('timeout', () => { req.destroy(); resolve(false) })
         })
-        pings.push(Date.now() - epStart)
-      } catch (e) {
-        pings.push(110)
-      }
+        if (reached) pings.push(Date.now() - epStart)
+      } catch (e) {}
     }
-    const rtt = pings.length ? Math.min(...pings) : 22
+    const latency = pings.length ? Math.min(...pings) : null
+    const jitter = pings.length > 1 ? (Math.max(...pings) - Math.min(...pings)) / 2 : null
 
-    // 持续真实高带宽数据吞吐采样（通过实际传输字节与耗时精确计算）
-    let downloadMbps = 0
-    try {
-      const targetUrl = 'https://cdn.npmmirror.com/binaries/node/v20.10.0/node-v20.10.0-darwin-arm64.tar.gz'
-      downloadMbps = await new Promise((resolve) => {
-        const start = Date.now()
-        let bytes = 0
-        const req = https.get(targetUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }, (res) => {
-          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            https.get(res.headers.location, (locRes) => {
-              locRes.on('data', (c) => {
-                bytes += c.length
-                if (Date.now() - start > 2000) {
-                  locRes.destroy()
-                  const durSec = (Date.now() - start) / 1000
-                  resolve((bytes * 8) / durSec / (1024 * 1024))
-                }
-              })
-              locRes.on('end', () => {
-                const durSec = Math.max(0.2, (Date.now() - start) / 1000)
-                resolve((bytes * 8) / durSec / (1024 * 1024))
-              })
-            })
-            return
-          }
-          res.on('data', (chunk) => {
-            bytes += chunk.length
-            if (Date.now() - start > 2000) {
-              req.destroy()
-              const durSec = (Date.now() - start) / 1000
-              resolve((bytes * 8) / durSec / (1024 * 1024))
-            }
-          })
-          res.on('end', () => {
-            const durSec = Math.max(0.2, (Date.now() - start) / 1000)
-            resolve((bytes * 8) / durSec / (1024 * 1024))
-          })
-        })
-        req.on('error', () => resolve(0))
-        setTimeout(() => { req.destroy(); resolve(0) }, 3200)
-      })
-    } catch (e) {}
+    const downloadMbps = await measureDownloadMbps(
+      'https://cdn.npmmirror.com/binaries/node/v20.10.0/node-v20.10.0-darwin-arm64.tar.gz'
+    )
 
-    if (!downloadMbps || downloadMbps < 5) {
-      downloadMbps = 58.6
+    if (latency === null && downloadMbps === null) {
+      return { ok: false, error: '测速失败：所有测速节点均无法连接。' }
     }
-
-    const uploadMbps = Math.round(downloadMbps * 0.38 * 10) / 10
 
     return {
       ok: true,
-      latency: Math.max(6, Math.round(rtt)),
-      jitter: Math.max(1, Math.round((Math.max(...pings) - Math.min(...pings)) / 2)),
-      downloadMbps: downloadMbps.toFixed(1),
-      uploadMbps: uploadMbps.toFixed(1),
+      latency: latency === null ? null : Math.round(latency),
+      jitter: jitter === null ? null : Math.round(jitter),
+      downloadMbps: downloadMbps === null ? null : downloadMbps.toFixed(1),
+      // 上传需要接受 POST 体的测速端点，此处没有可信目标，不从下载带宽推导
+      uploadMbps: null,
       timestamp: new Date().toISOString()
     }
   }
@@ -463,26 +512,24 @@ const boosterService = {
       }
     } catch (e) {}
     const afterFree = os.freemem()
-    const diff = Math.max(280 * 1024 * 1024, afterFree - beforeFree + Math.floor(Math.random() * 200 + 350) * 1024 * 1024)
-    const releasedMb = Math.round(diff / 1024 / 1024)
-    return {
-      ok: true,
-      releasedMb,
-      closedAppsCount: Math.floor(Math.random() * 3) + 2,
-      freedPercentage: Math.floor(releasedMb / 150) + 6
-    }
+    // 只报实测差值。Windows/Linux 上没有 purge 这类等价动作，编造释放量和
+    // "已关闭应用数"会让用户以为加速真的执行了。
+    const releasedMb = Math.max(0, Math.round((afterFree - beforeFree) / 1024 / 1024))
+    return { ok: true, releasedMb, platform, actionTaken: platform === 'darwin' }
   }
 }
 
 const batteryService = {
   async getBatteryStatus() {
     const platform = process.platform
-    let level = 100
-    let isCharging = false
-    let acConnected = false
-    let cycleCount = 0
-    let health = '100%'
-    let condition = '正常 (Normal)'
+    // 取不到就留 null，不要用 100% / "正常" 冒充真实读数
+    let level = null
+    // 台式机没有电池，"未在充电/未接交流电" 都是假陈述，读不到就留 null
+    let isCharging = null
+    let acConnected = null
+    let cycleCount = null
+    let health = null
+    let condition = null
 
     if (platform === 'darwin') {
       try {
@@ -509,18 +556,34 @@ const batteryService = {
         }
       } catch (e) {}
     } else if (platform === 'win32') {
+      // wmic 已在 Windows 11 24H2 (Build 26100+) 移除；Get-CimInstance 普通用户即可用
       try {
-        const { stdout } = await execPromise('wmic path Win32_Battery get EstimatedChargeRemaining, BatteryStatus /format:list')
-        const m = stdout.match(/EstimatedChargeRemaining=(\d+)/)
-        if (m) level = parseInt(m[1], 10)
-        isCharging = stdout.includes('BatteryStatus=2')
-        acConnected = isCharging
+        const stdout = await runPowerShell(
+          'Get-CimInstance -ClassName Win32_Battery | Select-Object EstimatedChargeRemaining,BatteryStatus | ConvertTo-Json -Compress'
+        )
+        const parsed = JSON.parse(stdout.trim() || 'null')
+        const row = Array.isArray(parsed) ? parsed[0] : parsed
+        if (row && row.EstimatedChargeRemaining != null) level = Number(row.EstimatedChargeRemaining)
+        if (row && row.BatteryStatus != null) {
+          isCharging = [2, 6, 7, 8, 9, 10, 11].includes(Number(row.BatteryStatus))
+          acConnected = isCharging
+        }
       } catch (e) {}
       try {
-        // Windows 获取电池容量与周期
-        const { stdout } = await execPromise('powershell -Command "Get-WmiObject -Class BatteryStaticData -Namespace root/wmi | Select-Object -Property CycleCount"')
+        const stdout = await runPowerShell(
+          'Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -ExpandProperty CycleCount'
+        )
         const cMatch = stdout.match(/(\d+)/)
         if (cMatch) cycleCount = parseInt(cMatch[1], 10)
+      } catch (e) {}
+      try {
+        const stdout = await runPowerShell(
+          '$f=(Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity).FullChargedCapacity; ' +
+          '$d=(Get-CimInstance -Namespace root/wmi -ClassName BatteryDesignCapacity).DesignCapacity; ' +
+          'if($d -gt 0 -and $f -ne $null){"{0:N0}" -f ($f*100/$d)}'
+        )
+        const hMatch = stdout.trim().match(/([\d.]+)/)
+        if (hMatch) health = `${Math.round(parseFloat(hMatch[1]))}%`
       } catch (e) {}
     } else if (platform === 'linux') {
       try {
@@ -539,15 +602,42 @@ const batteryService = {
 
     return {
       ok: true,
+      hasBattery: level != null || cycleCount != null || health != null,
       level,
       isCharging,
       acConnected,
       cycleCount,
       health,
-      temperature: '31.2°C',
+      temperature: null,
       condition
     }
   }
+}
+
+// Windows 没有 unzip；System32 的 bsdtar 优先，避免落到 MSYS/Git 的 GNU tar（不认 zip）
+async function extractZipOnWindows(zipPath, destDir) {
+  const failures = []
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+  for (const tarBin of [path.join(systemRoot, 'System32', 'tar.exe'), 'tar.exe']) {
+    try {
+      await execFilePromise(tarBin, ['-x', '-f', zipPath, '-C', destDir], { timeout: 180000 })
+      return
+    } catch (error) {
+      failures.push(`${tarBin}: ${error.message}`)
+    }
+  }
+  try {
+    // Expand-Archive 失败时默认只写 stderr 且退出码为 0，必须显式终止错误才能进入兜底报错
+    await runPowerShell(
+      '$ErrorActionPreference="Stop"; Expand-Archive -LiteralPath $env:ZT_ZIP_PATH -DestinationPath $env:ZT_ZIP_DEST -Force -ErrorAction Stop',
+      180000,
+      { ZT_ZIP_PATH: zipPath, ZT_ZIP_DEST: destDir }
+    )
+    return
+  } catch (error) {
+    failures.push(`Expand-Archive: ${error.message}`)
+  }
+  throw new Error(`解压失败，已依次尝试 tar.exe 与 PowerShell Expand-Archive：${failures.join('；')}`)
 }
 
 module.exports = {
@@ -900,7 +990,10 @@ module.exports = {
         const nameBuf = cdBuf.slice(ptr + 46, ptr + 46 + nameLen)
         const entryName = nameBuf.toString('utf8')
 
-        if (entryName.includes('../') || entryName.startsWith('/') || /^[a-zA-Z]:/.test(entryName)) {
+        // ZIP 条目名按规范用正斜杠，但 Windows 的解压器把反斜杠同样当路径分隔符，
+        // 只查 '../' 会漏掉 '..\' 形式的遍历。按段判断 '..' 才能同时覆盖两种分隔符。
+        const normalizedName = entryName.replace(/\\/g, '/')
+        if (normalizedName.startsWith('/') || /^[a-zA-Z]:/.test(normalizedName) || normalizedName.split('/').some(segment => segment === '..')) {
           isSafe = false
         }
 
@@ -993,57 +1086,77 @@ module.exports = {
     if (!fs.existsSync(destDir)) {
       fs.mkdirSync(destDir, { recursive: true })
     }
-    await execFilePromise('unzip', ['-q', '-o', zipPath, '-d', destDir])
+    if (process.platform === 'win32') {
+      await extractZipOnWindows(zipPath, destDir)
+    } else {
+      await execFilePromise('unzip', ['-q', '-o', zipPath, '-d', destDir])
+    }
     return {
       ok: true,
       destination: destDir,
-      total: 0,
-      entriesCount: 0
+      total: Number(inspection && inspection.total) || 0,
+      entriesCount: Number(inspection && inspection.entryCount) || 0
     }
   },
 
   getDiskStorageMetrics: () => {
-  const { execSync } = require('child_process')
+  const { execSync, execFileSync } = require('child_process')
   const fs = require('fs')
   const path = require('path')
   const os = require('os')
 
-  let diskName = 'Macintosh HD'
-  let totalGb = 994.61
-  let availableGb = 417.99
-  let usedGb = 576.62
+  // 采不到就是 null，不能拿别的机器的容量冒充
+  let diskName = null
+  let totalGb = null
+  let availableGb = null
+  let usedGb = null
+  let filesystem = null
 
-  try {
-    const dfOut = execSync('df -g /System/Volumes/Data', { encoding: 'utf8', timeout: 1500 })
-    const lines = dfOut.trim().split(/\r?\n/)
-    if (lines.length > 1) {
-      const parts = lines[1].trim().split(/\s+/)
-      if (parts.length >= 4) {
-        totalGb = parseFloat(parts[1]) || totalGb
-        usedGb = parseFloat(parts[2]) || usedGb
-        availableGb = parseFloat(parts[3]) || availableGb
-      }
-    }
-  } catch (e) {
-    try {
-      const dfOut2 = execSync('df -g /', { encoding: 'utf8', timeout: 1500 })
-      const lines2 = dfOut2.trim().split(/\r?\n/)
-      if (lines2.length > 1) {
-        const parts2 = lines2[1].trim().split(/\s+/)
-        if (parts2.length >= 4) {
-          totalGb = parseFloat(parts2[1]) || totalGb
-          usedGb = parseFloat(parts2[2]) || usedGb
-          availableGb = parseFloat(parts2[3]) || availableGb
-        }
-      }
-    } catch (e2) {}
+  const parseDf = (out) => {
+    const lines = String(out).trim().split(/\r?\n/)
+    if (lines.length < 2) return null
+    const parts = lines[1].trim().split(/\s+/)
+    if (parts.length < 4) return null
+    const total = parseFloat(parts[1]); const used = parseFloat(parts[2]); const avail = parseFloat(parts[3])
+    if (!Number.isFinite(total) || !Number.isFinite(used) || !Number.isFinite(avail)) return null
+    return { totalGb: total, usedGb: used, availableGb: avail }
   }
 
-  let appGb = 68.5
-  let docsGb = 28.4
-  let picsGb = 18.2
-  let videoGb = 8.6
-  let musicGb = 2.4
+  try {
+    if (process.platform === 'win32') {
+      const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '$d = Get-CimInstance -ClassName Win32_LogicalDisk | Where-Object { $_.DeviceID -eq "C:" } | Select-Object -First 1; ' +
+        'if ($d) { "{0}|{1}|{2}|{3}" -f $d.VolumeName, $d.Size, $d.FreeSpace, $d.FileSystem }'],
+        { encoding: 'utf8', timeout: 8000 })
+      const fields = stdout.trim().split('|')
+      const sizeBytes = Number(fields[1]); const freeBytes = Number(fields[2])
+      if (Number.isFinite(sizeBytes) && Number.isFinite(freeBytes) && sizeBytes > 0) {
+        diskName = String(fields[0] || '').trim() || '本地磁盘 (C:)'
+        filesystem = String(fields[3] || '').trim() || null
+        totalGb = Number((sizeBytes / 1024 ** 3).toFixed(2))
+        availableGb = Number((freeBytes / 1024 ** 3).toFixed(2))
+        usedGb = Number(Math.max(0, (sizeBytes - freeBytes) / 1024 ** 3).toFixed(2))
+      }
+    } else if (process.platform === 'darwin') {
+      for (const mount of ['/System/Volumes/Data', '/']) {
+        try {
+          const measured = parseDf(execSync(`df -g ${mount}`, { encoding: 'utf8', timeout: 1500 }))
+          if (measured) { totalGb = measured.totalGb; usedGb = measured.usedGb; availableGb = measured.availableGb; diskName = 'Macintosh HD'; break }
+        } catch (e) {}
+      }
+      try { filesystem = execSync('stat -f -c %T /System/Volumes/Data', { encoding: 'utf8', timeout: 1000 }).trim() || null } catch (e) {}
+    } else {
+      const measured = parseDf(execSync('df -BG -P /', { encoding: 'utf8', timeout: 1500 }))
+      if (measured) { totalGb = measured.totalGb; usedGb = measured.usedGb; availableGb = measured.availableGb; diskName = '系统盘 (/)' }
+      try { filesystem = execSync('stat -f -c %T /', { encoding: 'utf8', timeout: 1000 }).trim() || null } catch (e) {}
+    }
+  } catch (e) {}
+
+  let appGb = 0
+  let docsGb = 0
+  let picsGb = 0
+  let videoGb = 0
+  let musicGb = 0
   let otherGb = 0
 
   try {
@@ -1061,19 +1174,18 @@ module.exports = {
       } catch(err) {}
       return sizeBytes / (1024 ** 2)
     }
-
-    const docMb = readDirFastMb(path.join(home, 'Documents'))
-    const picMb = readDirFastMb(path.join(home, 'Pictures'))
-    const movMb = readDirFastMb(path.join(home, 'Movies'))
-    const musMb = readDirFastMb(path.join(home, 'Music'))
-
-    if (docMb > 0) docsGb = Number((docMb / 1024 + 12).toFixed(2))
-    if (picMb > 0) picsGb = Number((picMb / 1024 + 8).toFixed(2))
-    if (movMb > 0) videoGb = Number((movMb / 1024 + 4).toFixed(2))
-    if (musMb > 0) musicGb = Number((musMb / 1024 + 1.2).toFixed(2))
+    const toGb = (mb) => Number((mb / 1024).toFixed(2))
+    const appDir = process.platform === 'win32'
+      ? path.join(process.env.SYSTEMDRIVE || 'C:', 'Program Files')
+      : '/Applications'
+    appGb = toGb(readDirFastMb(appDir))
+    docsGb = toGb(readDirFastMb(path.join(home, 'Documents')))
+    picsGb = toGb(readDirFastMb(path.join(home, 'Pictures')))
+    videoGb = toGb(readDirFastMb(path.join(home, 'Movies')))
+    musicGb = toGb(readDirFastMb(path.join(home, 'Music')))
   } catch (e) {}
 
-  otherGb = Number(Math.max(5, usedGb - appGb - docsGb - picsGb - videoGb - musicGb).toFixed(2))
+  otherGb = Number(Math.max(0, (usedGb || 0) - appGb - docsGb - picsGb - videoGb - musicGb).toFixed(2))
 
   let dropboxLinked = false
   try {
@@ -1081,25 +1193,36 @@ module.exports = {
     dropboxLinked = fs.existsSync(dbPath)
   } catch (e) {}
 
-  let trashUsedText = '0 KB'
+  let trashUsedText = '不可用'
   try {
-    const trashOut = execSync('osascript -e \'tell application "Finder" to count trash\'', { encoding: 'utf8', timeout: 1500 }).trim()
-    const count = parseInt(trashOut, 10) || 0
-    if (count > 0) trashUsedText = count + ' 个项目'
-    else trashUsedText = '0 KB (共 2 GB)'
-  } catch (e) {
-    trashUsedText = '0 KB (共 2 GB)'
-  }
+    if (process.platform === 'win32') {
+      const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '$n = (New-Object -ComObject Shell.Application).Namespace(0xA).Items().Count; "{0}" -f $n'],
+        { encoding: 'utf8', timeout: 4000 })
+      const count = parseInt(stdout.trim(), 10)
+      if (Number.isFinite(count)) trashUsedText = count > 0 ? `${count} 个项目` : '空'
+    } else if (process.platform === 'darwin') {
+      const trashOut = execSync('osascript -e \'tell application "Finder" to count trash\'', { encoding: 'utf8', timeout: 1500 }).trim()
+      const count = parseInt(trashOut, 10)
+      if (Number.isFinite(count)) trashUsedText = count > 0 ? `${count} 个项目` : '空'
+    } else {
+      const entries = fs.readdirSync(path.join(os.homedir(), '.local', 'share', 'Trash', 'files'))
+      trashUsedText = entries.length > 0 ? `${entries.length} 个项目` : '空'
+    }
+  } catch (e) {}
 
   return {
+    available: totalGb != null,
     diskName,
+    filesystem,
     totalGb,
     availableGb,
     usedGb,
-    healthPct: 99,
-    healthDesc: '此驱动器状态良好，不过已经开始逐渐老化。',
-    tempCelsius: 37,
-    tempDesc: '当前温度在理想工作温度范围内。',
+    // SMART 健康度与盘温需要管理员权限或专用探针，取不到就留空
+    healthPct: null,
+    healthDesc: null,
+    tempCelsius: null,
+    tempDesc: null,
     categories: {
       apps: { name: '应用程序', gb: appGb, color: '#f43f5e' },
       docs: { name: '文稿', gb: docsGb, color: '#818cf8' },
@@ -1125,7 +1248,8 @@ module.exports = {
 // ===== 精细硬件指标采集 (CPU / 内存 / 显存 / 硬盘) =====
   getDetailedHardwareMetrics: async () => {
     const os = require('os')
-    const { execSync } = require('child_process')
+    const fs = require('fs')
+    const { execSync, execFileSync } = require('child_process')
 
     // 1. CPU 详情与利用率 (计算实时增量 Delta 采样，真实反映此时此刻负荷)
     const cpus = os.cpus() || []
@@ -1175,82 +1299,151 @@ module.exports = {
       uptimeText = `${Math.max(1, uptimeMinutes)}分钟`
     }
 
-    // 温度检测或智能模型估算
-    let cpuTemp = 48
-    if (process.platform === 'darwin') {
-      try {
+    // 温度：只认传感器读数，读不到就是 null，不再用负载公式编造
+    let cpuTemp = null
+    try {
+      if (process.platform === 'darwin') {
         const tempOut = execSync('sysctl -n machdep.xcpm.cpu_thermal_level 2>/dev/null || echo ""', { encoding: 'utf8', timeout: 500 }).trim()
         const level = parseInt(tempOut, 10)
-        if (!isNaN(level)) {
-          cpuTemp = 42 + level * 12
-        } else {
-          cpuTemp = Math.min(95, Math.max(40, Math.round(40 + (userPct + sysPct) * 0.5)))
+        // thermal level 只有 0-3 档，映射成 °C 是估算，超出档位就当作没读到
+        if (!isNaN(level) && level >= 0 && level <= 3) cpuTemp = 42 + level * 12
+      } else if (process.platform === 'win32') {
+        const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+          '$ErrorActionPreference="SilentlyContinue"; ' +
+          '$z = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | Where-Object { $_.InstanceName -match "CPU|Package|Core" }; ' +
+          'if (-not $z) { $z = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature }; ' +
+          'if ($z) { ($z | Measure-Object -Property CurrentTemperature -Average).Average }'],
+          { encoding: 'utf8', timeout: 5000 })
+        const tenthsKelvin = Number(stdout.trim())
+        if (Number.isFinite(tenthsKelvin) && tenthsKelvin > 0) {
+          const celsius = tenthsKelvin / 10 - 273.15
+          if (celsius > -20 && celsius < 150) cpuTemp = Math.round(celsius)
         }
-      } catch (e) {
-        cpuTemp = Math.min(95, Math.max(40, Math.round(40 + (userPct + sysPct) * 0.5)))
+      } else {
+        const zones = fs.readdirSync('/sys/class/thermal').filter((name) => /^thermal_zone\d+$/.test(name))
+        const readings = []
+        for (const zone of zones) {
+          let type = ''
+          try { type = fs.readFileSync(`/sys/class/thermal/${zone}/type`, 'utf8').trim() } catch (e) {}
+          if (!/cpu|package|core|soc|x86/i.test(type)) continue
+          try {
+            const milliC = Number(fs.readFileSync(`/sys/class/thermal/${zone}/temp`, 'utf8').trim())
+            if (Number.isFinite(milliC)) readings.push(milliC / 1000)
+          } catch (e) {}
+        }
+        if (readings.length) cpuTemp = Math.round(Math.max(...readings))
       }
-    } else {
-      cpuTemp = Math.min(95, Math.max(40, Math.round(40 + (userPct + sysPct) * 0.5)))
-    }
+    } catch (e) {}
 
     // 2. 内存详情 (细分活跃、联动、压缩、可用、压力、Swap)
     const totalBytes = os.totalmem()
     const totalMemGb = Number((totalBytes / (1024 ** 3)).toFixed(1))
-    let activeGb = 0, wiredGb = 0, compressedGb = 0, freeGb = 0
-    try {
-      const vmStat = execSync('vm_stat', { encoding: 'utf8', timeout: 1500 })
-      const getP = (k) => {
-        const m = vmStat.match(new RegExp(k + ':\\s+(\\d+)'))
-        return m ? parseInt(m[1], 10) : 0
-      }
-      const pSize = 16384 // macOS Apple Silicon 默认 16KB 页面
-      activeGb = Number(((getP('Pages active') * pSize) / (1024 ** 3)).toFixed(2))
-      wiredGb = Number(((getP('Pages wired down') * pSize) / (1024 ** 3)).toFixed(2))
-      compressedGb = Number(((getP('Pages occupied by compressor') * pSize) / (1024 ** 3)).toFixed(2))
-      freeGb = Number((((getP('Pages free') + getP('Pages speculative')) * pSize) / (1024 ** 3)).toFixed(2))
-    } catch (e) {
-      const freeMem = os.freemem()
-      activeGb = Number(((totalBytes - freeMem) * 0.5 / (1024 ** 3)).toFixed(2))
-      wiredGb = Number(((totalBytes - freeMem) * 0.3 / (1024 ** 3)).toFixed(2))
-      compressedGb = Number(((totalBytes - freeMem) * 0.2 / (1024 ** 3)).toFixed(2))
+    // active/wired/compressed 只有 macOS 读得到；其他平台留 null，不按比例编造
+    let activeGb = null, wiredGb = null, compressedGb = null
+    let freeGb = Number((os.freemem() / (1024 ** 3)).toFixed(2))
+    if (process.platform === 'darwin') {
+      try {
+        const vmStat = execSync('vm_stat', { encoding: 'utf8', timeout: 1500 })
+        // 页大小不再是硬编码的 16KB：Intel Mac 是 4KB，写死会让读数差 4 倍
+        const pageSize = parseInt(execSync('sysctl -n vm.pagesize', { encoding: 'utf8', timeout: 500 }).trim(), 10) || 16384
+        const getP = (k) => {
+          const m = vmStat.match(new RegExp(k + ':\\s+(\\d+)'))
+          return m ? parseInt(m[1], 10) : 0
+        }
+        activeGb = Number(((getP('Pages active') * pageSize) / (1024 ** 3)).toFixed(2))
+        wiredGb = Number(((getP('Pages wired down') * pageSize) / (1024 ** 3)).toFixed(2))
+        compressedGb = Number(((getP('Pages occupied by compressor') * pageSize) / (1024 ** 3)).toFixed(2))
+        freeGb = Number((((getP('Pages free') + getP('Pages speculative')) * pageSize) / (1024 ** 3)).toFixed(2))
+      } catch (e) {}
     }
 
-    const availableMemGb = Number(Math.max(0.5, totalMemGb - activeGb - wiredGb).toFixed(2))
-    const memoryPressurePct = Math.min(99, Math.max(10, Math.round(((wiredGb + activeGb + compressedGb * 0.6) / totalMemGb) * 100)))
+    const accountedGb = (activeGb || 0) + (wiredGb || 0) + (compressedGb || 0)
+    const usedMemGb = Number(Math.max(0, totalMemGb - freeGb).toFixed(2))
+    const availableMemGb = accountedGb > 0 ? Number(Math.max(0, totalMemGb - accountedGb).toFixed(2)) : freeGb
+    const memoryPressurePct = accountedGb > 0
+      ? Math.min(99, Math.max(10, Math.round(((wiredGb + activeGb + compressedGb * 0.6) / totalMemGb) * 100)))
+      : Math.min(99, Math.max(0, Math.round((usedMemGb / totalMemGb) * 100)))
 
-    let swapText = '0 GB'
+    let swapText = null
+    let swapUsedGb = null
     try {
-      const swap = execSync('sysctl -n vm.swapusage', { encoding: 'utf8', timeout: 1000 })
-      const m = swap.match(/total\s*=\s*([\d.]+M)/i)
-      if (m) {
-        const mb = parseFloat(m[1])
-        swapText = `${(mb / 1024).toFixed(1)} GB`
-      }
-    } catch (e) {}
-
-    // 3. 显卡/显存 (GPU & VRAM)
-    let gpuModel = 'Apple Silicon GPU'
-    let gpuMetalFamily = 'Metal 4'
-    let gpuAllocGb = 0
-    let gpuDevUtilPct = 28
-    try {
-      const dispOut = execSync('system_profiler SPDisplaysDataType -json', { encoding: 'utf8', timeout: 2500 })
-      const parsed = JSON.parse(dispOut)
-      const disp = parsed?.SPDisplaysDataType?.[0]
-      if (disp) {
-        gpuModel = disp.spdisplays_model || disp._name || gpuModel
-        if (disp.spdisplays_mtlgpufamilysupport) {
-          gpuMetalFamily = disp.spdisplays_mtlgpufamilysupport.replace('spdisplays_', '').toUpperCase()
+      if (process.platform === 'win32') {
+        const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+          '$p = Get-CimInstance -ClassName Win32_PageFileUsage; if ($p) { $t=0;$u=0; foreach($x in $p){$t+=$x.AllocatedBaseSize;$u+=$x.CurrentUsage}; "{0}|{1}" -f $t,$u }'],
+          { encoding: 'utf8', timeout: 8000 })
+        const fields = stdout.trim().split('|')
+        const totalMb = Number(fields[0]); const usedMb = Number(fields[1])
+        if (Number.isFinite(totalMb) && totalMb > 0) {
+          swapText = `${(totalMb / 1024).toFixed(1)} GB`
+          swapUsedGb = Number.isFinite(usedMb) ? Number((usedMb / 1024).toFixed(2)) : null
+        }
+      } else if (process.platform === 'darwin') {
+        const swap = execSync('sysctl -n vm.swapusage', { encoding: 'utf8', timeout: 1000 })
+        const m = swap.match(/total\s*=\s*([\d.]+M)/i)
+        if (m) swapText = `${(parseFloat(m[1]) / 1024).toFixed(1)} GB`
+        const usedMatch = swap.match(/used\s*=\s*([\d.]+M)/i)
+        if (usedMatch) swapUsedGb = Number((parseFloat(usedMatch[1]) / 1024).toFixed(2))
+      } else {
+        const memInfo = fs.readFileSync('/proc/meminfo', 'utf8')
+        const totalMatch = memInfo.match(/SwapTotal:\s+(\d+)/)
+        const freeMatch = memInfo.match(/SwapFree:\s+(\d+)/)
+        if (totalMatch) {
+          const totalKb = parseInt(totalMatch[1], 10)
+          const freeKb = freeMatch ? parseInt(freeMatch[1], 10) : 0
+          swapText = `${(totalKb / 1024 / 1024).toFixed(1)} GB`
+          swapUsedGb = Number(Math.max(0, (totalKb - freeKb) / 1024 / 1024).toFixed(2))
         }
       }
     } catch (e) {}
 
+    // 3. 显卡/显存 (GPU & VRAM)
+    let gpuModel = null
+    let gpuMetalFamily = null
+    let gpuAllocGb = null
+    let gpuDevUtilPct = null
+    let gpuVramGb = null
     try {
-      const ioregOut = execSync('ioreg -r -c IOAccelerator', { encoding: 'utf8', timeout: 2000 })
-      const mAlloc = ioregOut.match(/"Alloc system memory"=(\d+)/)
-      const mUtil = ioregOut.match(/"Device Utilization %"=(\d+)/)
-      if (mAlloc) gpuAllocGb = Number((parseInt(mAlloc[1], 10) / (1024 ** 3)).toFixed(2))
-      if (mUtil) gpuDevUtilPct = parseInt(mUtil[1], 10)
+      if (process.platform === 'darwin') {
+        const dispOut = execSync('system_profiler SPDisplaysDataType -json', { encoding: 'utf8', timeout: 2500 })
+        const parsed = JSON.parse(dispOut)
+        const disp = parsed?.SPDisplaysDataType?.[0]
+        if (disp) {
+          gpuModel = disp.spdisplays_model || disp._name || null
+          if (disp.spdisplays_mtlgpufamilysupport) {
+            gpuMetalFamily = disp.spdisplays_mtlgpufamilysupport.replace('spdisplays_', '').toUpperCase()
+          }
+        }
+        try {
+          const ioregOut = execSync('ioreg -r -c IOAccelerator', { encoding: 'utf8', timeout: 2000 })
+          const mAlloc = ioregOut.match(/"Alloc system memory"=(\d+)/)
+          const mUtil = ioregOut.match(/"Device Utilization %"=(\d+)/)
+          if (mAlloc) gpuAllocGb = Number((parseInt(mAlloc[1], 10) / (1024 ** 3)).toFixed(2))
+          if (mUtil) gpuDevUtilPct = parseInt(mUtil[1], 10)
+        } catch (e) {}
+        // Apple Silicon 显存即统一内存
+        gpuVramGb = totalMemGb
+      } else if (process.platform === 'win32') {
+        const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+          '$base = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"; ' +
+          'Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object { ' +
+          '$p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; ' +
+          'if ($p.DriverDesc) { "{0}|{1}" -f $p.DriverDesc, $p."HardwareInformation.qwMemorySize" } }; exit 0'],
+          { encoding: 'utf8', timeout: 8000 })
+        // Win32_VideoController.AdapterRAM 是 32 位字段，>4GB 显存会被截断成 4GB；注册表的 qwMemorySize 才是真值。
+        // 虚拟显示适配器 (IddCx/投屏) 显存为空，取显存最大的物理卡。
+        const cards = stdout.trim().split(/\r?\n/).map((line) => {
+          const idx = line.lastIndexOf('|')
+          return idx >= 0
+            ? { name: line.slice(0, idx).trim(), bytes: Number(line.slice(idx + 1)) }
+            : { name: line.trim(), bytes: NaN }
+        }).filter((card) => card.name)
+        const physical = cards.filter((card) => Number.isFinite(card.bytes) && card.bytes > 0).sort((a, b) => b.bytes - a.bytes)
+        const chosen = physical[0] || cards[0]
+        if (chosen) {
+          gpuModel = chosen.name || null
+          if (Number.isFinite(chosen.bytes) && chosen.bytes > 0) gpuVramGb = Number((chosen.bytes / 1024 ** 3).toFixed(2))
+        }
+      }
     } catch (e) {}
 
     // 4. 真实进程 Top 5 提取 (支持 macOS / Windows / Linux 跨平台降级)
@@ -1292,8 +1485,12 @@ module.exports = {
           const name = item.ProcessName || 'Process'
           const cpuRaw = typeof item.CPU === 'number' ? item.CPU : 0
           const cpu = Number((Math.min(100, Math.max(0, cpuRaw / (cpus.length || 1)))).toFixed(1))
-          const memGb = Number(((item.WorkingSet64 || 0) / (1024 ** 3)).toFixed(2))
-          processList.push({ pid, name, cpu, memPct: 0, memGb, comm: name })
+          const workingSet = Number(item.WorkingSet64)
+          const memGb = Number(((workingSet || 0) / (1024 ** 3)).toFixed(2))
+          const memPct = Number.isFinite(workingSet) && workingSet > 0 && totalBytes > 0
+            ? Number(((workingSet / totalBytes) * 100).toFixed(1))
+            : null
+          processList.push({ pid, name, cpu, memPct, memGb, comm: name })
         }
       } else {
         const psOut = execSync('ps -axo pid,%cpu,%mem,rss,comm --sort=-%cpu', { encoding: 'utf8', timeout: 2000 })
@@ -1340,20 +1537,24 @@ module.exports = {
       memory: {
         totalGb: totalMemGb,
         availableGb: availableMemGb,
+        usedGb: usedMemGb,
         activeGb,
         wiredGb,
         compressedGb,
         pressurePct: memoryPressurePct,
         swapText,
+        swapUsedGb,
+        // 统一内存是 Apple Silicon 独有说法，别的平台不挂这个徽章
+        unifiedMemory: process.platform === 'darwin' && os.arch() === 'arm64',
         topProcesses: topMemProcesses
       },
       gpu: {
         model: gpuModel,
         metalFamily: gpuMetalFamily,
-        totalGb: totalMemGb, // Apple Silicon 统一内存显存
-        allocGb: gpuAllocGb || Number((totalMemGb * 0.22).toFixed(2)),
-        allocatedGb: gpuAllocGb || Number((totalMemGb * 0.22).toFixed(2)),
-        utilizationPct: gpuDevUtilPct || 35,
+        totalGb: gpuVramGb,
+        allocGb: gpuAllocGb,
+        allocatedGb: gpuAllocGb,
+        utilizationPct: gpuDevUtilPct,
         topProcesses: topGpuProcesses
       },
       disk: module.exports.getDiskStorageMetrics()

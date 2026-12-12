@@ -41,6 +41,7 @@ jobs:
       linux_plugins: ${{ steps.split.outputs.linux_plugins }}
       windows_plugins: ${{ steps.split.outputs.windows_plugins }}
       macos_plugins: ${{ steps.split.outputs.macos_plugins }}
+      needs_sidecar: ${{ contains(steps.split.outputs.linux_plugins, 'ztools-cc-switch') || contains(steps.split.outputs.windows_plugins, 'ztools-cc-switch') || contains(steps.split.outputs.macos_plugins, 'ztools-cc-switch') }}
 
     steps:
       - name: Wait for previous workflow runs
@@ -120,13 +121,58 @@ jobs:
             release/build-info.macos.json
           if-no-files-found: error
 
-  build-linux:
+  # cc-switch 的 Rust sidecar 只能在各平台原生编译，但插件 ZIP 只由 linux runner
+  # 打包（三元素 platform 声明固定走 linux 组），所以这里先跨 runner 产出全部
+  # sidecar，再由 build-linux 下载进 preload/bin 一起进包。
+  build-sidecar:
     needs: detect
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            artifact: linux
+          - runner: windows-latest
+            artifact: windows
+          - runner: macos-latest
+            artifact: macos
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        if: needs.detect.outputs.needs_sidecar == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        if: needs.detect.outputs.needs_sidecar == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/ztools-cc-switch/rust-sidecar
+
+      - name: Build sidecar
+        if: needs.detect.outputs.needs_sidecar == 'true'
+        working-directory: plugins/ztools-cc-switch
+        run: node scripts/build-sidecar.mjs
+
+      - name: Upload sidecar binaries
+        if: needs.detect.outputs.needs_sidecar == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cc-switch-sidecar-${{ matrix.artifact }}
+          path: plugins/ztools-cc-switch/preload/bin/
+          if-no-files-found: error
+
+  build-linux:
+    needs: [detect, build-sidecar]
     if: needs.detect.outputs.has_linux == 'true'
     uses: ./.github/workflows/build-release-plugin-platform.yml
     with:
       platform_name: linux
       runner: ubuntu-latest
+      cc_switch_sidecar: ${{ needs.detect.outputs.needs_sidecar == 'true' }}
 
   build-windows:
     needs: detect
@@ -145,11 +191,12 @@ jobs:
       runner: macos-latest
 
   release:
-    needs: [detect, build-linux, build-windows, build-macos]
+    needs: [detect, build-sidecar, build-linux, build-windows, build-macos]
     if: |
       always() &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.has_changes == 'true' &&
+      needs.build-sidecar.result == 'success' &&
       (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') &&
       (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
       (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')

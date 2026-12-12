@@ -21,7 +21,7 @@ Rust sidecar 负责 Claude、Codex、Gemini 的高风险配置写入、备份和
 
 生产构建会保留可审核的 CommonJS Preload 源码，并把 `preload/node_modules` 原始模块结构复制到发布产物；ZTools 运行态无需临时联网安装依赖。
 
-当前插件声明支持 macOS、Windows 与 Linux。发布流水线分别在三个原生 GitHub Actions runner 上编译并测试 Rust sidecar，再聚合为同一个可审核插件包；macOS 包含 Apple Silicon/Intel，Windows 与 Linux 当前提供 x64 sidecar，其他架构会降级使用 Preload 的 JavaScript 配置写入实现。
+当前插件声明支持 macOS、Windows 与 Linux。发布流水线分别在三个原生 GitHub Actions runner 上编译 Rust sidecar，再聚合为同一个可审核插件包；macOS 包含 Apple Silicon/Intel，Windows 与 Linux 当前提供 x64 sidecar，其他架构会降级使用 Preload 的 JavaScript 配置写入实现。
 
 ## 功能
 
@@ -206,7 +206,7 @@ dist/
     └── package.json
 ```
 
-Preload 与 Rust 源码按 ZTools 审核要求保持可读，没有混淆。`npm run build` 会先按 `preload/package-lock.json` 安装 Preload 依赖，并构建当前系统 sidecar；macOS 会同时构建 Apple Silicon 与 Intel。PR/Release CI 会额外在 Windows、Linux 与 macOS 原生 runner 上执行 `npm run test:platform`，下载三个 runner 的 sidecar 后以 `CC_SWITCH_UNIVERSAL_BUILD=1` 强制校验通用包。`tar`、`json5`、`yaml` 声明在 `preload/package.json`，发布工具会按 Preload 依赖结构处理。若手工运行 `dist`，请在 `dist/preload` 安装生产依赖：
+Preload 与 Rust 源码按 ZTools 审核要求保持可读，没有混淆。`npm run build` 会先按 `preload/package-lock.json` 安装 Preload 依赖，并构建当前系统 sidecar；macOS 会同时构建 Apple Silicon 与 Intel。Release CI 会在 Windows、Linux 与 macOS 原生 runner 上各自编译 sidecar（macOS 一次产出 Apple Silicon 与 Intel 两份），由 Linux 打包任务下载全部产物后以 `CC_SWITCH_UNIVERSAL_BUILD=1` 强制校验通用包，缺任何一个平台就构建失败。三系统原生 `npm run test:platform` 回归目前还没有接进流水线，仍需在发布前人工执行。`tar`、`json5`、`yaml` 声明在 `preload/package.json`，发布工具会按 Preload 依赖结构处理。若手工运行 `dist`，请在 `dist/preload` 安装生产依赖：
 
 ```bash
 npm install --omit=dev --prefix dist/preload
@@ -248,7 +248,7 @@ ztools publish
 
 上游 cc-switch 是 Tauri/Rust 桌面应用，不能把其窗口运行时直接嵌入 ZTools Webview。本项目对照上游公开源码独立实现配置兼容层，并通过 CommonJS Preload 暴露最小业务接口。当前版本覆盖八客户端 Provider、Claude/Codex/Gemini Universal Provider、Skills 仓库发现/搜索/ZIP 批量安装/更新/备份恢复、Claude/Codex 项目 Profiles、OpenCode OMO/OMO Slim Profiles、全局 HTTP(S)/SOCKS5 出站代理、MCP/Prompts、本地路由/接管、故障转移、Thinking 整流、四类 API 协议及逐 Token SSE 转换、Codex/xAI/Copilot OAuth 账户池、Claude/Codex/Gemini 官方额度、七类 Provider Coding Plan、Provider 测速、七客户端 Sessions 与文件/SQLite 精确回收站、四客户端历史用量导入、OpenClaw Workspace/Daily Memory/Agents/Tools/Env/Health/模型目录、Hermes Memory/模型状态/Web Dashboard、环境冲突诊断、用量日志、本地备份、WebDAV 与 S3 云同步；其余上游边缘模块仍在后续迁移清单中。
 
-ZTools 市场会把多平台插件默认交给 Linux runner 打包。本项目在仓库 PR/Release 工作流中增加独立 sidecar 矩阵：Linux x64、Windows x64 与 macOS 双架构先各自在原生 runner 编译并执行平台回归，再由 Linux 打包任务下载全部产物并生成唯一通用 ZIP。Claude Desktop 3P 配置库只在 macOS/Windows 可用；Linux 仍支持 Claude Code、Codex、Gemini CLI、OpenCode、OpenClaw、Hermes 与 GrokBuild。Linux 打开终端时依次尝试 `x-terminal-emulator`、GNOME Terminal、Konsole 和 xterm。
+ZTools 市场会把多平台插件默认交给 Linux runner 打包。本项目在仓库 Release 工作流中增加独立 sidecar 矩阵：Linux x64、Windows x64 与 macOS 双架构先各自在原生 runner 编译，再由 Linux 打包任务下载全部产物并生成唯一通用 ZIP。Claude Desktop 3P 配置库只在 macOS/Windows 可用；Linux 仍支持 Claude Code、Codex、Gemini CLI、OpenCode、OpenClaw、Hermes 与 GrokBuild。Linux 打开终端时依次尝试 `x-terminal-emulator`、GNOME Terminal、Konsole 和 xterm。
 
 ## License
 

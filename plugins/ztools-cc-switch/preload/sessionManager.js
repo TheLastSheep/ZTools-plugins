@@ -79,6 +79,7 @@ function createSessionManager(options = {}) {
   const dataDir = path.resolve(options.dataDir)
   const trashDir = path.join(dataDir, 'session-trash')
   const execFileImpl = options.execFile || execFile
+  const sidecar = options.sidecar || null
   const codexDir = path.resolve(options.codexHome || process.env.CODEX_HOME || path.join(homeDir, '.codex'))
   const xdgData = options.xdgDataHome ? path.resolve(options.xdgDataHome) : process.env.XDG_DATA_HOME ? path.resolve(process.env.XDG_DATA_HOME) : path.join(homeDir, '.local', 'share')
   const roots = {
@@ -161,8 +162,39 @@ function createSessionManager(options = {}) {
     for (const file of files) { try { const value = await readJsonLimited(file); if (!value.id) continue; const title = value.title || basename(value.directory); result.push(meta('opencode', value.id, path.join(storage, 'message', value.id), { title: truncate(title), summary: truncate(title), projectDir: value.directory, createdAt: parseTimestamp(value.time?.created), lastActiveAt: parseTimestamp(value.time?.updated), storageType: 'json' })) } catch {} }
     return result
   }
-  async function sqliteQuery(db, sql) {
-    try { const result = await execFileImpl('sqlite3', ['-readonly', '-json', db, sql], { timeout: 5000, maxBuffer: 12 * 1024 * 1024 }); return JSON.parse(result.stdout || '[]') } catch { return [] }
+  // SQLite 会话有三层来源：内嵌 SQLite 的 Rust sidecar（三平台都有产物，且读得到
+  // WAL 里未 checkpoint 的提交）→ 系统 sqlite3 CLI（开发机常见）→ 都没有。
+  // 最后一种必须明说，不能像以前那样 catch 掉返回空数组——那会让 Windows 用户
+  // 看到"这个工具没有会话"，而真相是"读不了"。
+  const sqliteIssues = []
+  let cliUsable = null
+  function noteSqliteIssue(error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (sqliteIssues.includes(message)) return
+    sqliteIssues.push(message)
+    if (sqliteIssues.length > 5) sqliteIssues.shift()
+  }
+  function hasSidecarSqlite() { return Boolean(sidecar && typeof sidecar.isAvailable === 'function' && sidecar.isAvailable()) }
+  function getSqliteHealth() {
+    if (hasSidecarSqlite()) return { engine: 'sidecar', available: true, issues: [...sqliteIssues] }
+    if (cliUsable === true) return { engine: 'cli', available: true, issues: [...sqliteIssues] }
+    if (cliUsable === false) return { engine: 'unavailable', available: false, issues: [...sqliteIssues] }
+    return { engine: 'unknown', available: null, issues: [...sqliteIssues] }
+  }
+  async function sqliteQuery(db, sql, opts = {}) {
+    if (hasSidecarSqlite()) {
+      try { const rows = await sidecar.querySqlite(db, sql, opts); return Array.isArray(rows) ? rows : [] }
+      catch (error) { noteSqliteIssue(error); return [] }
+    }
+    try {
+      const result = await execFileImpl('sqlite3', ['-readonly', '-json', db, sql], { timeout: 5000, maxBuffer: 12 * 1024 * 1024 })
+      cliUsable = true
+      return JSON.parse(result.stdout || '[]')
+    } catch (error) {
+      if (error && error.code === 'ENOENT') cliUsable = false
+      noteSqliteIssue(error)
+      return []
+    }
   }
   function resolveCodexPath(value) {
     const raw = String(value || '').trim()
@@ -292,10 +324,17 @@ function createSessionManager(options = {}) {
     if (!columns.length || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) throw new Error('SQLite 回收站列名无效')
     return `INSERT INTO "${table}" (${columns.map((column) => `"${column}"`).join(',')}) VALUES (${columns.map((column) => sqlLiteral(row[column])).join(',')});`
   }
+  async function runSqliteWrite(db, sql, opts = {}) {
+    if (hasSidecarSqlite()) return sidecar.executeSqliteBatch(db, sql)
+    try { const result = await execFileImpl('sqlite3', [db, sql], opts); cliUsable = true; return result }
+    catch (error) { if (error && error.code === 'ENOENT') cliUsable = false; throw error }
+  }
   async function createSqliteBackup(db, backup) {
     await fsp.mkdir(path.dirname(backup), { recursive: true })
     await fsp.rm(backup, { force: true })
-    await execFileImpl('sqlite3', [db, `VACUUM INTO '${backup.replace(/'/g, "''")}'`], { timeout: 15000 })
+    if (hasSidecarSqlite()) return sidecar.vacuumSqliteInto(db, backup)
+    try { await execFileImpl('sqlite3', [db, `VACUUM INTO '${backup.replace(/'/g, "''")}'`], { timeout: 15000 }); cliUsable = true }
+    catch (error) { if (error && error.code === 'ENOENT') cliUsable = false; throw error }
   }
   async function sqliteSessionSnapshot(providerId, db, id) {
     const escaped = id.replace(/'/g, "''")
@@ -304,7 +343,12 @@ function createSessionManager(options = {}) {
       : [['session', `id='${escaped}'`], ['message', `session_id='${escaped}'`], ['part', `session_id='${escaped}'`]]
     const tables = []
     for (const [name, where] of definitions) tables.push({ name, rows: await sqliteQuery(db, `SELECT * FROM "${name}" WHERE ${where};`) })
-    if (!tables[0].rows.length) throw new Error('SQLite 会话已不存在')
+    if (!tables[0].rows.length) {
+      const health = getSqliteHealth()
+      // 引擎读失败也会得到空行，这时候说"会话已不存在"是假陈述
+      if (health.issues.length) throw new Error(`无法读取 SQLite 会话：${health.issues[health.issues.length - 1]}`)
+      throw new Error('SQLite 会话已不存在')
+    }
     return tables
   }
   async function deleteSession(providerId, sessionId, sourcePath) {
@@ -317,7 +361,7 @@ function createSessionManager(options = {}) {
       const sql = providerId === 'hermes'
         ? `BEGIN; DELETE FROM messages WHERE session_id='${id}'; DELETE FROM sessions WHERE id='${id}'; COMMIT;`
         : `BEGIN; DELETE FROM part WHERE session_id='${id}'; DELETE FROM message WHERE session_id='${id}'; DELETE FROM session WHERE id='${id}'; COMMIT;`
-      await execFileImpl('sqlite3', [parsed.db, sql], { timeout: 5000 })
+      await runSqliteWrite(parsed.db, sql, { timeout: 5000 })
       const manifest = { id: trashId, providerId, sessionId, title: session.title || null, deletedAt: Date.now(), moved: [], sqliteRestore: { db: parsed.db, backupPath: backup, tables } }
       try { await fsp.writeFile(path.join(trashDir, `${trashId}.json`), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 }) }
       catch (error) { await fsp.copyFile(backup, parsed.db).catch(() => {}); throw error }
@@ -418,7 +462,7 @@ function createSessionManager(options = {}) {
       if (!statements.length) throw new Error('SQLite Session 恢复数据为空')
       const preRestoreBackup = path.join(trashDir, `${trashId}-pre-restore-${path.basename(sqlite.db)}.bak`)
       await createSqliteBackup(sqlite.db, preRestoreBackup)
-      await execFileImpl('sqlite3', [sqlite.db, `BEGIN IMMEDIATE; ${statements.join(' ')} COMMIT;`], { timeout: 10000 })
+      await runSqliteWrite(sqlite.db, `BEGIN IMMEDIATE; ${statements.join(' ')} COMMIT;`, { timeout: 10000 })
       await fsp.rm(manifestPath)
       return { restored: true, providerId: manifest.providerId, sessionId: manifest.sessionId, backupPath: preRestoreBackup }
     }
@@ -439,7 +483,7 @@ function createSessionManager(options = {}) {
       throw error
     }
   }
-  return { listSessions, getSessionMessages, deleteSession, deleteSessions, launchSession, listTrash, restoreTrash, getRoots: () => structuredClone(roots), _internal: { scanClaude, scanCodex, scanGemini, scanOpenCodeJson, scanOpenCodeSqlite, scanOpenClaw, scanHermes, scanHermesSqlite, scanGrokBuild, loadCodexThreadTitles } }
+  return { listSessions, getSessionMessages, deleteSession, deleteSessions, launchSession, listTrash, restoreTrash, getSqliteHealth, getRoots: () => structuredClone(roots), _internal: { scanClaude, scanCodex, scanGemini, scanOpenCodeJson, scanOpenCodeSqlite, scanOpenClaw, scanHermes, scanHermesSqlite, scanGrokBuild, loadCodexThreadTitles } }
 }
 
 module.exports = { parseTimestamp, extractText, truncate, quoteShell, quotePowerShell, codexRequestHeadingPayload, extractCodexPromptFromIdeContext, codexTitleCandidate, createSessionManager }

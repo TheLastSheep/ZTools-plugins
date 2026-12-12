@@ -4,6 +4,7 @@
   "description": "集中查看软硬件状态，并管理应用卸载、开机启动、垃圾清理与局域网设备。",
   "author": "Harris",
   "version": "0.3.0",
+  "platform": ["darwin", "win32", "linux"],
   "main": "index.html",
   "preload": "preload/index.cjs",
   "logo": "logo.svg",

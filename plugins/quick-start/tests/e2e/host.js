@@ -27,7 +27,15 @@ async function useTestDisplay(electronApp, displayName) {
       window.on('focus', () => { window.sdqdE2EWasFocused = true })
       window.setFocusable(false)
       window.focus = () => {}
-      window.show = window.showInactive.bind(window)
+      const show = window.show.bind(window)
+      window.show = () => {
+        // macOS sheets use the native show path and remain attached to the non-focusable host.
+        if (process.platform === 'darwin' && window.isModal() && window.getParentWindow()) {
+          show()
+        } else {
+          window.showInactive()
+        }
+      }
       window.setPosition(
         Math.max(x, Math.floor(center.x - bounds.width / 2)),
         Math.max(y, Math.floor(center.y - bounds.height / 2)),

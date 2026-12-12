@@ -93,7 +93,7 @@ async function loadSoftware() {
   try {
     const apps = await api.getInstalledApps()
     installed.value = apps ?? []
-    if (!apps) error.value = '请在 ZTools 中授权读取应用目录，批准后重新读取。'
+    if (!apps) error.value = '未获得读取 ZTools 应用目录的权限。'
   } catch (cause) {
     error.value = cause.message
   } finally {

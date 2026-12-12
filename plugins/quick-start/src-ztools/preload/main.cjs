@@ -59,8 +59,15 @@ async function hasPermissions(apis, reason) {
   const granted = new Set((status?.granted ?? []).map(entry => entry?.api ?? entry))
   const missing = apis.filter(api => !granted.has(api))
   if (status?.fullAccess || !missing.length && status) return true
-  if (reason && host.requestInternalApiPermissions) await host.requestInternalApiPermissions(missing, reason)
-  return false
+  if (!reason) return false
+
+  if (typeof host.requestInternalApiPermissionsAndWait === 'function') {
+    const result = await host.requestInternalApiPermissionsAndWait(missing, reason)
+    return result?.success === true && missing.every(api => result.grantedApis?.includes(api))
+  }
+
+  const result = await host.requestInternalApiPermissions?.(missing, reason)
+  return result?.success === true && result.status === 'granted'
 }
 
 const APP_CATALOG_PERMISSION = 'internal:get-commands'

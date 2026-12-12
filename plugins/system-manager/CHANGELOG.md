@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 - 2026-12-12
+
+### 修复
+
+- Windows 解压改走 System32 tar + Expand-Archive 兜底，路径经环境变量传入。
+- 测速不再编造上传、延迟与抖动数值，采不到就显示未测。
+- 内存占比按真实总量计算；Zip Slip 检测覆盖反斜杠遍历。
+- 首页去掉硬编码的 macOS 文案与假数据。
+- 打包脚本改用可写句柄 fsync，Windows 不再 EPERM。
+- manifest 补齐 `platform` 三平台声明。
+
 ## 0.3.0 - 2026-08-31
 
 ### 新增

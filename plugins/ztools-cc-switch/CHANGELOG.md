@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.54.1 - 2026-12-12
+
+### 修复
+
+- SQLite 读写与备份改走 Rust sidecar，Windows 没有 sqlite3 CLI 时不再静默返回空结果。
+- 工具探测支持 Windows 的 .cmd shim。
+- sidecar 输出上限改为分页读取。
+
 ## 1.54.0 - 2026-09-01
 
 ### 优化

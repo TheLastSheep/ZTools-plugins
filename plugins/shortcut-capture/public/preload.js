@@ -2,14 +2,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { clipboard, ipcRenderer, nativeImage } = require("electron");
+const { captureLayout, centeredLayout } = require("./editor-layout.js");
 
 const MAX_IMAGE_BYTES = 80 * 1024 * 1024;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]);
 const EDITOR_KEY_PREFIX = "shortcut-capture:editor:";
 const EDITOR_CLOSE_CHANNEL = "shortcut-capture-editor-close";
-const EDITOR_TOOLBAR_MIN_WIDTH = 620;
-const EDITOR_MAX_VISIBLE_ASPECT = 5;
-const EDITOR_BOTTOM_SHADOW_SPACE = 18;
 
 function notify(message, type = "error") {
   if (typeof ztools.showNotification === "function") {
@@ -198,11 +196,6 @@ function getDefaultSavePath() {
   return path.join(downloads, defaultFileName());
 }
 
-function clamp(value, min, max) {
-  if (max < min) return min;
-  return Math.min(Math.max(value, min), max);
-}
-
 function parseHashData(queryStr) {
   return String(queryStr || "")
     .split("&")
@@ -250,42 +243,32 @@ function sendEditorCloseEvent() {
   return false;
 }
 
-async function createEditorWindow(dataUrl, callback) {
+function editorLayout(dataUrl, selection) {
+  const anchored = captureLayout(selection, ztools, process.platform);
+  if (anchored) return anchored;
+
   const point = ztools.getCursorScreenPoint();
   const display = ztools.getDisplayNearestPoint(point);
   const bounds = display && display.bounds ? display.bounds : { x: 0, y: 0, width: 1200, height: 800 };
-  const scale = displayScaleFactor(display);
-  const size = imageSize(dataUrl);
-  const cssWidth = Math.ceil(size.width / scale);
-  const cssHeight = Math.ceil(size.height / scale);
-  const heightBasedMaxWidth = Math.max(EDITOR_TOOLBAR_MIN_WIDTH, Math.ceil(cssHeight * EDITOR_MAX_VISIBLE_ASPECT));
-  const availableContentWidth = Math.min(bounds.width - 80, heightBasedMaxWidth);
-  const availableContentHeight = bounds.height - 140;
-  const viewScale = Math.min(1, availableContentWidth / cssWidth, availableContentHeight / cssHeight);
-  const contentWidth = Math.ceil(cssWidth * viewScale);
-  const contentHeight = Math.ceil(cssHeight * viewScale);
-  const winWidth = Math.max(EDITOR_TOOLBAR_MIN_WIDTH + 40, contentWidth + 24);
-  const winHeight = Math.max(260, contentHeight + 64 + EDITOR_BOTTOM_SHADOW_SPACE);
+  return centeredLayout(imageSize(dataUrl), point, bounds, displayScaleFactor(display));
+}
+
+async function createEditorWindow(dataUrl, selection, callback) {
+  const { frame, ...layout } = editorLayout(dataUrl, selection);
   const key = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
   ztools.dbStorage.setItem(editorStorageKey(key), {
     dataUrl,
-    scale,
-    viewScale,
-    cssWidth,
-    cssHeight,
+    ...layout,
     createdAt: Date.now()
   });
 
-  const x = clamp(point.x - Math.floor(winWidth / 2), bounds.x, bounds.x + bounds.width - winWidth);
-  const y = clamp(point.y - Math.floor(winHeight / 2), bounds.y, bounds.y + bounds.height - winHeight);
   const win = ztools.createBrowserWindow(editorUrl(key), {
     title: "截图工具",
     useContentSize: true,
-    width: Math.floor(winWidth),
-    height: Math.floor(winHeight),
-    x: Math.floor(x),
-    y: Math.floor(y),
+    // 允许 macOS 上覆盖菜单栏的选区保持原坐标，避免系统将整个编辑器推入工作区。
+    enableLargerThanScreen: Boolean(layout.placement),
+    ...frame,
     minimizable: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -322,9 +305,9 @@ function capture(callback) {
   }
 
   // 将窗口隐藏和取帧交给宿主统一处理，避免提前启动隐藏动画。
-  ztools.screenCapture((imgBase64) => {
+  ztools.screenCapture((imgBase64, bounds) => {
     Promise.resolve()
-      .then(() => callback(imgBase64))
+      .then(() => callback(imgBase64, bounds))
       .then((shouldKill = true) => {
         if (shouldKill !== false) closePluginSoon(true);
       }, (error) => {
@@ -351,7 +334,7 @@ function killPluginNow() {
 async function openImagePayload(payload) {
   const payloads = typeof payload === "string" ? payload.split("#") : [payload];
   const dataUrl = normalizeImagePayload(payloads[0]);
-  await createEditorWindow(dataUrl, (win) => {
+  await createEditorWindow(dataUrl, null, (win) => {
     if (payloads.length > 1) {
       const { x, y } = parseHashData(payloads[1]);
       if (x !== undefined && y !== undefined) {
@@ -375,9 +358,9 @@ window.exports = {
     mode: "none",
     args: {
       enter: () => runSafely(() => {
-        capture(async (imgBase64) => {
+        capture(async (imgBase64, bounds) => {
           if (!imgBase64) return true;
-          await createEditorWindow(imgBase64);
+          await createEditorWindow(imgBase64, bounds);
           return false;
         });
       })
